@@ -1200,6 +1200,19 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
     _ -> false
   end
 
+  # The picture the page drew, if it drew one. The file name is checked to be a name in the
+  # gallery and nothing more: an event log is not a place to discover a path traversal, and a
+  # missing image is a nullable column rather than a refused impression.
+  defp ad_image(file) when is_binary(file) do
+    trimmed = String.trim(file)
+
+    if Path.basename(trimmed) == trimmed and not String.contains?(trimmed, "..") and
+         String.ends_with?(trimmed, ".webp"),
+       do: trimmed
+  end
+
+  defp ad_image(_file), do: nil
+
   # Two skipped interstitials in a row are a clear "not this": the catalogue goes quiet for a
   # week. The read is advisory, so a store that cannot answer must not take the story down with
   # it — an unknown silence is no silence.
