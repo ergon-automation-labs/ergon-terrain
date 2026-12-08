@@ -5,7 +5,8 @@ defmodule BotArmyTerrain.Ads do
   A creative is a text ad first: a title, two short paragraphs that *show* why a lesson is
   useful, and one question with a blank where she supplies the connection. A `media` key may
   name a motion-comic enhancement, but the text is canonical and the page never depends on the
-  video.
+  video. An `images` list may name stills from the gallery, and then the picture is decoration
+  with a caption: the card reads the same with the gallery dark.
 
   Interstitials are not an ad network. There are two slots — the end of a chapter
   (`story_boundary`) and the first scene of the next (`chapter_start`, used for the recap) — one
@@ -26,9 +27,16 @@ defmodule BotArmyTerrain.Ads do
   @silence_days 7
   @max_per_day 2
   @max_per_lesson 3
-  @required_fields ~w(id kind slot air_after title body lesson)
+  @required_fields ~w(id kind slot title body lesson)
   @kinds ~w(trailer sponsor recap correction psa)
   @runtime_ads_default "/var/lib/bot_army/terrain_bot/ads"
+
+  # A creative that may air after more than one chapter. A trailer and a recap are tied to one
+  # boundary by their meaning — a trailer is "next", a recap is "previously" — so the reuse
+  # seam is only open to the two kinds that are content rather than position.
+  @reuse_kinds ~w(sponsor psa)
+  @max_images 8
+  @image_extension ".webp"
 
   @doc """
   Whether the catalogue has already spent its budget for `creative` on `date`.
@@ -64,6 +72,12 @@ defmodule BotArmyTerrain.Ads do
 
   The read is local: a handful of JSON files, the already-cached chapter list, and string
   checks. No model, no render, no network.
+
+  Options:
+
+    * `:silent` — the story's ads are asleep after two skips in a row.
+    * `:impressions` — the last week's impression rows. They do not change *which* creative
+      airs, but they decide which of its pictures she is about to see: art rotates by airing.
   """
   def for_chapter(progress, _date, opts \\ []) do
     if enabled?() and not silent?(opts) do
@@ -74,7 +88,7 @@ defmodule BotArmyTerrain.Ads do
       |> Enum.find(&allowed?(&1, chapter_id))
       |> case do
         nil -> nil
-        creative -> decorate(creative, chapter_id, "chapter_end:")
+        creative -> decorate(creative, chapter_id, "chapter_end:", image_for(creative, opts))
       end
     end
   end
@@ -87,18 +101,18 @@ defmodule BotArmyTerrain.Ads do
   first scene, so a reload mid-chapter cannot bring it back. It survives `ads_enabled: false`
   and the skip-silence rule: turning off commercials is not the same as turning off the story.
   """
-  def for_scene(progress, _date, _opts \\ []) do
-    chapter_recap(progress)
+  def for_scene(progress, _date, opts \\ []) do
+    chapter_recap(progress, opts)
   end
 
   defp silent?(opts), do: Keyword.get(opts, :silent, false)
 
-  defp chapter_recap(progress) do
+  defp chapter_recap(progress, opts) do
     chapter = Story.chapter(progress.chapter)
     previous = previous_chapter(progress.chapter)
 
     if chapter && previous && progress.scene_id == chapter["start"] do
-      recap_for(progress.chapter, previous, chapter)
+      recap_for(progress.chapter, previous, chapter, opts)
     end
   end
 
@@ -158,12 +172,12 @@ defmodule BotArmyTerrain.Ads do
       "recap" =>
         Enum.any?(creatives, fn creative ->
           creative["kind"] == "recap" and creative["slot"] == @chapter_start_slot and
-            creative["air_after"] == chapter_id
+            chapter_id in air_after_ids(creative)
         end),
       "trailer" =>
         Enum.any?(creatives, fn creative ->
           creative["kind"] == "trailer" and creative["slot"] == @slot and
-            creative["air_after"] == chapter_id
+            chapter_id in air_after_ids(creative)
         end)
     }
   end
@@ -207,23 +221,23 @@ defmodule BotArmyTerrain.Ads do
     |> Enum.all?(fn answer -> not String.contains?(text, String.downcase(answer)) end)
   end
 
-  defp recap_for(chapter_id, previous, chapter) do
+  defp recap_for(chapter_id, previous, chapter, opts) do
     creatives()
     |> Enum.filter(fn creative ->
-      creative["slot"] == @chapter_start_slot and creative["air_after"] == previous["id"]
+      creative["slot"] == @chapter_start_slot and previous["id"] in air_after_ids(creative)
     end)
     |> Enum.sort_by(&{order(&1), &1["id"]})
     |> Enum.find(&recap_allowed?(&1, previous, chapter))
     |> case do
       nil -> nil
-      creative -> decorate(creative, chapter_id, "chapter_start:")
+      creative -> decorate(creative, chapter_id, "chapter_start:", image_for(creative, opts))
     end
   end
 
   defp candidates(chapter_id) do
     creatives()
     |> Enum.filter(fn creative ->
-      creative["slot"] == @slot and creative["air_after"] == chapter_id
+      creative["slot"] == @slot and chapter_id in air_after_ids(creative)
     end)
     |> Enum.sort_by(&{order(&1), &1["id"]})
   end
@@ -315,7 +329,7 @@ defmodule BotArmyTerrain.Ads do
     |> Enum.join("\n")
   end
 
-  defp decorate(creative, chapter_id, prefix) do
+  defp decorate(creative, chapter_id, prefix, image) do
     %{
       "id" => creative["id"],
       "kind" => creative["kind"],
@@ -324,10 +338,58 @@ defmodule BotArmyTerrain.Ads do
       "body" => creative["body"],
       "tagline" => creative["tagline"],
       "media" => creative["media"],
+      "image" => image,
       "sponsor" => creative["sponsor"],
       "lesson" => creative["lesson"]
     }
   end
+
+  # Art is per airing, not per creative. A sponsor allowed after four chapters is drawn up to
+  # three times, and the second drawing should not be the same picture as the first: the
+  # rotation is the count of impressions the creative already has, round-robin and never
+  # random, so a refresh cannot reshuffle the art and a repeat cannot repeat the joke. The
+  # index is the same one the event log records, which is what makes "the picture she saw" a
+  # fact rather than a reconstruction.
+  defp image_for(creative, opts) do
+    case images(creative) do
+      [] ->
+        nil
+
+      [only] ->
+        only
+
+      list ->
+        airings = airings(Keyword.get(opts, :impressions, []), creative["id"])
+        Enum.at(list, rem(airings, length(list)))
+    end
+  end
+
+  defp images(creative) do
+    case creative["images"] do
+      list when is_list(list) -> Enum.filter(list, &valid_image?/1)
+      _ -> []
+    end
+  end
+
+  defp airings(impressions, creative_id) when is_list(impressions) do
+    Enum.count(impressions, fn event -> field(event, :creative_id) == creative_id end)
+  end
+
+  defp airings(_impressions, _creative_id), do: 0
+
+  defp valid_image?(%{"file" => file, "alt" => alt}) when is_binary(file) and is_binary(alt),
+    do: String.ends_with?(file, @image_extension) and String.trim(alt) != ""
+
+  defp valid_image?(_image), do: false
+
+  # `air_after` is one chapter or a list of them. One place reads it, so a creative cannot air
+  # at a boundary one rule believes in and another does not.
+  defp air_after_ids(%{"air_after" => list}) when is_list(list),
+    do: Enum.filter(list, &is_binary/1)
+
+  defp air_after_ids(%{"air_after" => id}) when is_binary(id), do: [id]
+
+  defp air_after_ids(_creative), do: []
 
   defp order(creative), do: creative["order"] || 0
 
@@ -350,7 +412,9 @@ defmodule BotArmyTerrain.Ads do
 
     missing ++
       kind_errors(creative["kind"], creative, id) ++
-      tagline_errors(creative["tagline"], id) ++ media_errors(creative["media"], id)
+      tagline_errors(creative["tagline"], id) ++
+      air_after_errors(creative, id) ++
+      media_errors(creative["media"], id) ++ image_errors(creative["images"], id)
   end
 
   defp kind_errors(kind, creative, id) when kind in @kinds do
@@ -370,20 +434,89 @@ defmodule BotArmyTerrain.Ads do
   end
 
   defp content_errors(kind, creative, id) do
-    chapter_id = creative["air_after"]
+    ids = air_after_ids(creative)
+
+    case Enum.reject(ids, &known_boundary?/1) do
+      [_ | _] = unknown ->
+        Enum.map(unknown, &"#{id}: air_after #{inspect(&1)} is not in the season")
+
+      [] ->
+        # Authored ahead of the chapter it follows: there is no canon to check the body
+        # against yet, so it is not an error. `for_chapter` will not serve it before the
+        # boundary exists.
+        if Enum.any?(ids, &(Story.chapter(&1) == nil)) do
+          []
+        else
+          kind_content_errors(kind, creative, id)
+        end
+    end
+  end
+
+  defp known_boundary?(chapter_id) do
+    Story.chapter(chapter_id) != nil or Story.season_chapter(chapter_id) != nil
+  end
+
+  defp air_after_errors(creative, id) do
+    ids = air_after_ids(creative)
 
     cond do
-      Story.chapter(chapter_id) ->
-        kind_content_errors(kind, creative, id)
+      ids == [] ->
+        ["#{id}: air_after must name a chapter"]
 
-      Story.season_chapter(chapter_id) ->
-        # Authored ahead of the chapter it follows. There is no canon to check it against
-        # yet, so it is not an error; `for_chapter` will not serve it before the boundary.
-        []
+      length(ids) > 1 and creative["kind"] not in @reuse_kinds ->
+        [
+          "#{id}: only a #{Enum.join(@reuse_kinds, " or ")} may air after more than one " <>
+            "chapter — a trailer and a recap are tied to their boundary"
+        ]
 
       true ->
-        ["#{id}: air_after #{inspect(chapter_id)} is not in the season"]
+        []
     end
+  end
+
+  # A picture is a name in the gallery and a sentence of caption. The name is a file name, not
+  # a path: the gallery is a directory the operator fills, and an ad must not be able to read
+  # anywhere else. The extension is `.webp` because the 480-wide derivative is the one a phone
+  # should download for decoration — a 700 KB PNG is the archive, not the card.
+  defp image_errors(nil, _id), do: []
+  defp image_errors([], _id), do: []
+
+  defp image_errors(images, id) when is_list(images) do
+    if length(images) > @max_images do
+      ["#{id}: at most #{@max_images} images"]
+    else
+      Enum.flat_map(images, &image_error(&1, id)) ++ duplicate_image_errors(images, id)
+    end
+  end
+
+  defp image_errors(_images, id), do: ["#{id}: images must be a list"]
+
+  defp image_error(%{"file" => file, "alt" => alt}, id) when is_binary(file) and is_binary(alt) do
+    cond do
+      String.trim(alt) == "" ->
+        ["#{id}: image #{file} needs an alt — the caption is what the picture does not say"]
+
+      Path.basename(file) != file or String.contains?(file, "..") ->
+        ["#{id}: image #{file} must be a file name in the gallery, not a path"]
+
+      not String.ends_with?(file, @image_extension) ->
+        ["#{id}: image #{file} must be a #{@image_extension} — run make assets-derive"]
+
+      true ->
+        []
+    end
+  end
+
+  defp image_error(image, id),
+    do: ["#{id}: image #{inspect(image)} needs a file and an alt"]
+
+  defp duplicate_image_errors(images, id) do
+    images
+    |> Enum.map(& &1["file"])
+    |> Enum.reject(&is_nil/1)
+    |> Enum.frequencies()
+    |> Enum.filter(fn {_file, count} -> count > 1 end)
+    |> Enum.map(fn {file, count} -> "#{id}: image #{file} appears #{count} times" end)
   end
 
   defp kind_content_errors("trailer", creative, id), do: trailer_errors(creative, id)
@@ -404,7 +537,7 @@ defmodule BotArmyTerrain.Ads do
   end
 
   defp recap_errors(creative, id) do
-    previous = Story.chapter(creative["air_after"])
+    previous = Story.chapter(List.first(air_after_ids(creative)))
     current = next_chapter(creative)
 
     cond do
@@ -420,13 +553,14 @@ defmodule BotArmyTerrain.Ads do
   end
 
   defp sponsor_errors(creative, id) do
-    next = next_chapter(creative)
-
-    if sponsor_allowed?(creative, creative["air_after"], next) do
-      []
-    else
-      ["#{id}: the sponsoring lesson is too young, or the body leaks the next chapter"]
-    end
+    air_after_ids(creative)
+    |> Enum.reject(fn chapter_id ->
+      sponsor_allowed?(creative, chapter_id, Story.next_chapter(chapter_id))
+    end)
+    |> Enum.map(fn chapter_id ->
+      "#{id}: the sponsoring lesson is too young at #{chapter_id}, or the body leaks " <>
+        "the next chapter"
+    end)
   end
 
   defp lesson_errors(creative, lesson, id) do
@@ -445,7 +579,7 @@ defmodule BotArmyTerrain.Ads do
     end
   end
 
-  defp next_chapter(creative), do: Story.next_chapter(creative["air_after"])
+  defp next_chapter(creative), do: Story.next_chapter(List.first(air_after_ids(creative)) || "")
 
   defp tagline_errors(nil, _id), do: []
 

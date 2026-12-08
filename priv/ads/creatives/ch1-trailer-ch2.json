@@ -14,5 +14,11 @@
   "media": {
     "key": "ch1-trailer-ch2",
     "poster": "ch1-trailer-ch2.jpg"
-  }
+  },
+  "images": [
+    {
+      "file": "2026-12-08_737907721_00001_.webp",
+      "alt": "shelves of identical figures in black frames, one row lit orange"
+    }
+  ]
 }

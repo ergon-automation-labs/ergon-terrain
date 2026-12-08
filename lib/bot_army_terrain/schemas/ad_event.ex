@@ -4,6 +4,9 @@ defmodule BotArmyTerrain.Schemas.AdEvent do
 
   The row is intentionally small: `creative_id` and `boundary_key` are the identity, `kind`
   is what happened, and `occurred_on` is the household day that the silence rule reads.
+  `image` is which picture the card was drawn with, when the creative carried a gallery still:
+  the rotation is a round-robin over airings, so the index alone would say what *should* have
+  been on screen, and this column says what was.
   """
 
   use Ecto.Schema
@@ -19,11 +22,12 @@ defmodule BotArmyTerrain.Schemas.AdEvent do
     field(:kind, :string)
     field(:boundary_key, :string)
     field(:occurred_on, :date)
+    field(:image, :string)
 
     timestamps(type: :utc_datetime_usec)
   end
 
-  @fields [:creative_id, :kind, :boundary_key, :occurred_on]
+  @fields [:creative_id, :kind, :boundary_key, :occurred_on, :image]
 
   def fields, do: @fields
   def kinds, do: @kinds

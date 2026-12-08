@@ -2,7 +2,12 @@
   "id": "ch3-sponsor-ch1",
   "kind": "sponsor",
   "slot": "story_boundary",
-  "air_after": "ch3",
+  "air_after": [
+    "ch3",
+    "ch4",
+    "ch5",
+    "ch6"
+  ],
   "lesson": "A green light is a claim, not a fact.",
   "order": 20,
   "sponsor": "The Quiet Archive",
@@ -11,5 +16,15 @@
   "tagline": {
     "prompt": "What claim are you treating as a fact right now?",
     "max_chars": 140
-  }
+  },
+  "images": [
+    {
+      "file": "fax_award_00002_.webp",
+      "alt": "a machine holding up a blank white card beside one red and one green indicator bar"
+    },
+    {
+      "file": "2026-12-08_424243_00002_.webp",
+      "alt": "a receipt printer on a desk in an empty lecture hall, its small display lit"
+    }
+  ]
 }
