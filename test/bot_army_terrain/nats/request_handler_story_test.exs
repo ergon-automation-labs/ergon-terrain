@@ -9,6 +9,51 @@ defmodule BotArmyTerrain.NATS.RequestHandlerStoryTest do
 
   setup :verify_on_exit!
 
+  defmodule FakeSpots do
+    @moduledoc false
+    def serve(tenant, request) do
+      send(Application.fetch_env!(:bot_army_terrain, :spots_test_pid), {:serve, tenant, request})
+      Application.get_env(:bot_army_terrain, :serve_reply)
+    end
+
+    def record_event(tenant, attrs) do
+      send(
+        Application.fetch_env!(:bot_army_terrain, :spots_test_pid),
+        {:record_event, tenant, attrs}
+      )
+
+      {:ok, %{"recorded" => true}}
+    end
+
+    def list(filters) do
+      send(Application.fetch_env!(:bot_army_terrain, :spots_test_pid), {:list, filters})
+      {:ok, []}
+    end
+
+    def produce(request) do
+      send(Application.fetch_env!(:bot_army_terrain, :spots_test_pid), {:produce, request})
+      {:ok, %{"status" => "queued"}}
+    end
+  end
+
+  # The handler publishes its reply through the NATS connection. The runtime's Connection is pointed
+  # at a fake Gnat process, which lets the test read what the page would have been sent.
+  defmodule FakeGnat do
+    @moduledoc false
+    use GenServer
+
+    def start_link(test_pid), do: GenServer.start_link(__MODULE__, test_pid)
+
+    def init(test_pid), do: {:ok, test_pid}
+
+    def handle_call({:pub, topic, message, _opts}, _from, test_pid) do
+      send(test_pid, {:published, topic, message})
+      {:reply, :ok, test_pid}
+    end
+
+    def handle_call(_other, _from, test_pid), do: {:reply, {:error, :timeout}, test_pid}
+  end
+
   setup do
     me = self()
 
@@ -24,7 +69,19 @@ defmodule BotArmyTerrain.NATS.RequestHandlerStoryTest do
 
     Application.put_env(:bot_army_terrain, :story_dir, dir)
 
-    stub(BotArmyTerrain.AdEventStoreMock, :recent, fn _tenant, _kind, _limit -> [] end)
+    Application.put_env(:bot_army_terrain, :spots_client, FakeSpots)
+    Application.put_env(:bot_army_terrain, :spots_test_pid, me)
+    Application.put_env(:bot_army_terrain, :serve_reply, nil)
+
+    Application.put_env(:bot_army_terrain, :ads_producer, fn _tenant, _chapter ->
+      {:ok, :ready}
+    end)
+
+    gnat = start_supervised!({FakeGnat, me})
+    connection = BotArmyLibraryRuntime.NATS.Connection
+    original = :sys.get_state(connection).connection
+    :sys.replace_state(connection, &%{&1 | connection: gnat})
+    on_exit(fn -> :sys.replace_state(connection, &%{&1 | connection: original}) end)
 
     on_exit(fn ->
       File.rm_rf(dir)
@@ -32,6 +89,9 @@ defmodule BotArmyTerrain.NATS.RequestHandlerStoryTest do
       Application.delete_env(:bot_army_terrain, :story_reviewer)
       Application.delete_env(:bot_army_terrain, :story_writer)
       Application.delete_env(:bot_army_terrain, :ads_producer)
+      Application.delete_env(:bot_army_terrain, :spots_client)
+      Application.delete_env(:bot_army_terrain, :spots_test_pid)
+      Application.delete_env(:bot_army_terrain, :serve_reply)
     end)
 
     :ok
@@ -42,6 +102,12 @@ defmodule BotArmyTerrain.NATS.RequestHandlerStoryTest do
       {:msg, %{topic: topic, body: Jason.encode!(payload), reply_to: "_INBOX.terrain.test"}},
       %{}
     )
+  end
+
+  defp reply_data do
+    assert_received {:published, "_INBOX.terrain.test", message}
+    %{"ok" => true, "data" => data} = Jason.decode!(message)
+    data
   end
 
   defp greek_deck do
@@ -187,5 +253,91 @@ defmodule BotArmyTerrain.NATS.RequestHandlerStoryTest do
     end)
 
     assert {:noreply, _} = ask("terrain.story.next", %{"date" => "2026-11-14"})
+  end
+
+  describe "interstitials" do
+    @spot %{
+      "id" => "ch1-trailer-ch2",
+      "kind" => "trailer",
+      "topic" => "The door decides the row.",
+      "scope" => "terrain",
+      "title" => "Next",
+      "body" => "A body.",
+      "boundary_key" => "chapter_end:ch1"
+    }
+
+    test "the end of a chapter carries the spot spots served, with the lesson the page reads" do
+      Application.put_env(:bot_army_terrain, :serve_reply, @spot)
+      expect(BotArmyTerrain.StoryStoreMock, :get, fn _ -> %{Story.start() | scene_id: "end"} end)
+
+      assert {:noreply, _} = ask("terrain.story.today", %{"date" => "2026-11-14"})
+
+      assert_received {:serve, _tenant, request}
+      assert request["slot"] == "story_boundary"
+      assert request["boundary_key"] == "chapter_end:ch1"
+      assert request["kind_topics"]["trailer"] == [Story.chapter("ch2")["lesson"]]
+
+      interstitial = reply_data()["body"]["interstitial"]
+      assert interstitial["id"] == "ch1-trailer-ch2"
+      assert interstitial["lesson"] == "The door decides the row."
+      refute Map.has_key?(interstitial, "topic")
+      refute Map.has_key?(interstitial, "scope")
+    end
+
+    test "the end of a chapter has no interstitial when spots serves nothing" do
+      expect(BotArmyTerrain.StoryStoreMock, :get, fn _ -> %{Story.start() | scene_id: "end"} end)
+
+      assert {:noreply, _} = ask("terrain.story.today", %{"date" => "2026-11-14"})
+
+      assert_received {:serve, _tenant, _request}
+      refute Map.has_key?(reply_data()["body"], "interstitial")
+    end
+
+    test "ads_enabled: false never asks spots for a chapter-end commercial" do
+      Application.put_env(:bot_army_terrain, :ads_enabled, false)
+      on_exit(fn -> Application.delete_env(:bot_army_terrain, :ads_enabled) end)
+      Application.put_env(:bot_army_terrain, :serve_reply, @spot)
+      expect(BotArmyTerrain.StoryStoreMock, :get, fn _ -> %{Story.start() | scene_id: "end"} end)
+
+      assert {:noreply, _} = ask("terrain.story.today", %{"date" => "2026-11-14"})
+
+      refute_received {:serve, _, _}
+      refute Map.has_key?(reply_data()["body"], "interstitial")
+    end
+
+    test "the first scene of a chapter carries the recap spots served" do
+      recap = %{@spot | "id" => "ch1-recap-ch2", "kind" => "recap", "topic" => "A lesson."}
+      Application.put_env(:bot_army_terrain, :serve_reply, recap)
+      expect(BotArmyTerrain.StoryStoreMock, :get, fn _ -> Story.start("ch2") end)
+
+      assert {:noreply, _} = ask("terrain.story.today", %{"date" => "2026-11-14"})
+
+      assert_received {:serve, _tenant, request}
+      assert request["slot"] == "chapter_start"
+      assert request["respect_silence"] == false
+
+      interstitial = reply_data()["body"]["interstitial"]
+      assert interstitial["kind"] == "recap"
+      assert interstitial["lesson"] == "A lesson."
+    end
+
+    test "a scene with no spot has no interstitial" do
+      expect(BotArmyTerrain.StoryStoreMock, :get, fn _ -> Story.start("ch2") end)
+
+      assert {:noreply, _} = ask("terrain.story.today", %{"date" => "2026-11-14"})
+
+      assert_received {:serve, _tenant, _request}
+      refute Map.has_key?(reply_data()["body"], "interstitial")
+    end
+
+    test "a mid-chapter scene does not ask spots at all" do
+      greek_deck()
+      expect(BotArmyTerrain.StoryStoreMock, :get, fn _ -> Story.start() end)
+
+      assert {:noreply, _} = ask("terrain.story.today", %{"date" => "2026-11-14"})
+
+      refute_received {:serve, _, _}
+      refute Map.has_key?(reply_data()["body"], "interstitial")
+    end
   end
 end
