@@ -487,14 +487,15 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
          {:ok, kind} <- ad_kind(msg["kind"]),
          {:ok, boundary_key} <- required_string(msg["boundary_key"], :missing_boundary_key),
          {:ok, date} <- tip_date(msg["date"], DateTime.utc_now()),
-         {:ok, event} <-
-           ad_event_store().record(tenant_id, %{
-             creative_id: creative_id,
-             kind: kind,
-             boundary_key: boundary_key,
-             occurred_on: date
+         {:ok, recorded} <-
+           spots_client().record_event(tenant_id, %{
+             "creative_id" => creative_id,
+             "kind" => kind,
+             "boundary_key" => boundary_key,
+             "date" => Date.to_iso8601(date),
+             "image" => ad_image(msg["image"])
            }) do
-      BotArmyLibraryRuntime.NATS.Reply.ok(%{"event" => event})
+      BotArmyLibraryRuntime.NATS.Reply.ok(%{"event" => recorded})
     else
       {:error, reason} ->
         BotArmyLibraryRuntime.NATS.Reply.error(ad_event_error(reason), ad_event_code(reason))
@@ -1019,8 +1020,8 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   defp pitch_store,
     do: Application.get_env(:bot_army_terrain, :pitch_store, BotArmyTerrain.PitchStore)
 
-  defp ad_event_store,
-    do: Application.get_env(:bot_army_terrain, :ad_event_store, BotArmyTerrain.AdEventStore)
+  defp spots_client,
+    do: Application.get_env(:bot_army_terrain, :spots_client, BotArmyTerrain.SpotsClient)
 
   defp pitch_attrs(%{"event" => "shown"} = msg, state, now) do
     {:ok,
@@ -1090,13 +1091,11 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   defp ad_event_error(:missing_creative_id), do: "creative_id required"
   defp ad_event_error(:missing_boundary_key), do: "boundary_key required"
   defp ad_event_error(:unknown_ad_event), do: "that is not an interstitial event"
-  defp ad_event_error(%Ecto.Changeset{}), do: "the event could not be saved"
   defp ad_event_error(other), do: "the event refused (#{inspect(other)})"
 
   defp ad_event_code(:missing_creative_id), do: :missing_creative_id
   defp ad_event_code(:missing_boundary_key), do: :missing_boundary_key
   defp ad_event_code(:unknown_ad_event), do: :unknown_ad_event
-  defp ad_event_code(%Ecto.Changeset{}), do: :ad_event_refused
   defp ad_event_code(_other), do: :ad_event_refused
 
   defp pitch_error(:missing_project_id), do: "project_id required"
@@ -1162,42 +1161,23 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   end
 
   # An interstitial belongs to a boundary: a chapter end or the first scene of a chapter she just
-  # began, chosen from the local creative catalogue, and never for a page still being written.
-  # A recap is story, not inventory, so neither `ads_enabled: false` nor a skipped commercial
-  # keeps it off the first scene. Only the end-of-chapter trailer obeys the silence rule.
-  defp with_interstitial(:scene, body, progress, date, tenant_id) do
-    ad = BotArmyTerrain.Ads.for_scene(progress, date)
+  # began. Terrain builds the story's request; spots chooses, caps and silences. A slow or absent
+  # spots bot costs the page its interstitial, never the page.
+  defp with_interstitial(:scene, body, progress, date, tenant_id),
+    do: put_ad(body, tenant_id, BotArmyTerrain.Ads.scene_request(progress, date))
 
-    if ad && not ad_seen?(tenant_id, ad["boundary_key"]), do: put_ad(body, ad), else: body
-  end
-
-  defp with_interstitial(:end, body, progress, date, tenant_id) do
-    ad = BotArmyTerrain.Ads.for_chapter(progress, date, silent: ad_silent?(tenant_id, date))
-
-    if ad && commercial_allowed?(tenant_id, date, ad), do: put_ad(body, ad), else: body
-  end
+  defp with_interstitial(:end, body, progress, date, tenant_id),
+    do: put_ad(body, tenant_id, BotArmyTerrain.Ads.chapter_end_request(progress, date))
 
   defp with_interstitial(_mode, body, _progress, _date, _tenant_id), do: body
 
-  defp put_ad(body, ad), do: Map.put(body, "interstitial", ad)
+  defp put_ad(body, _tenant_id, nil), do: body
 
-  defp commercial_allowed?(tenant_id, date, ad) do
-    not ad_seen?(tenant_id, ad["boundary_key"]) and
-      not BotArmyTerrain.Ads.capped?(ad_impressions(tenant_id, date), date, ad)
-  end
-
-  # A cap is advisory: a store that cannot answer must not take the page down. Unknown budget
-  # is treated as available, and an unknown boundary as unseen.
-  defp ad_impressions(tenant_id, date) do
-    ad_event_store().impressions_since(tenant_id, Date.add(date, -6))
-  rescue
-    _ -> []
-  end
-
-  defp ad_seen?(tenant_id, boundary_key) do
-    ad_event_store().seen?(tenant_id, boundary_key)
-  rescue
-    _ -> false
+  defp put_ad(body, tenant_id, request) do
+    case spots_client().serve(tenant_id, request) do
+      %{} = spot -> Map.put(body, "interstitial", BotArmyTerrain.Ads.to_interstitial(spot))
+      _ -> body
+    end
   end
 
   # The picture the page drew, if it drew one. The file name is checked to be a name in the
@@ -1212,17 +1192,6 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   end
 
   defp ad_image(_file), do: nil
-
-  # Two skipped interstitials in a row are a clear "not this": the catalogue goes quiet for a
-  # week. The read is advisory, so a store that cannot answer must not take the story down with
-  # it — an unknown silence is no silence.
-  defp ad_silent?(tenant_id, date) do
-    tenant_id
-    |> ad_event_store().recent("skip", 2)
-    |> BotArmyTerrain.Ads.silenced?(date)
-  rescue
-    _ -> false
-  end
 
   # The page never waits on a model. When the chapter she is in has no next chapter yet, the
   # writer is asked at the first scene (prefetch); at the end, the page either turns itself or

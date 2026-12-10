@@ -52,11 +52,6 @@ defmodule BotArmyTerrain.NATS.Consumer do
       subject: "events.llm.completion.terrain.story_generation",
       type: :subscribe,
       description: "Story chapter generation"
-    },
-    %{
-      subject: "events.llm.completion.terrain.story_ads",
-      type: :subscribe,
-      description: "Story interstitial generation"
     }
   ]
 
@@ -305,11 +300,6 @@ defmodule BotArmyTerrain.NATS.Consumer do
 
   defp handle_command("events.llm.completion.terrain.story_generation", msg) do
     BotArmyTerrain.StoryWriter.complete(msg)
-    :ok
-  end
-
-  defp handle_command("events.llm.completion.terrain.story_ads", msg) do
-    BotArmyTerrain.AdsProducer.complete(msg)
     :ok
   end
 
