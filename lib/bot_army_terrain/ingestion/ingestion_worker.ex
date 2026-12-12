@@ -11,6 +11,7 @@ defmodule BotArmyTerrain.Ingestion.IngestionWorker do
   alias BotArmyTerrain.Ingestion.CsvParser
   alias BotArmyTerrain.TrackStore
   alias BotArmyTerrain.ChunkStore
+
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
   end
@@ -50,6 +51,9 @@ defmodule BotArmyTerrain.Ingestion.IngestionWorker do
           content_hash = content_hash_front(front)
 
           attrs = %{
+            # `content_chunks.tenant_id` is NOT NULL: a chunk without a tenant is not
+            # addressable, so every ingest path has to name one.
+            tenant_id: BotArmyLibraryCore.Tenant.default_tenant_id(),
             track_id: track.id,
             source_type: "csv",
             source_path: path,
@@ -63,12 +67,16 @@ defmodule BotArmyTerrain.Ingestion.IngestionWorker do
             _ -> :skip
           end
         end
+
         chunks_processed = length(rows)
 
         # Keep track chunk_count in sync (total chunks for this track)
         BotArmyTerrain.TrackStore.update_chunk_count_from_store(track.id)
 
-        Logger.info("Terrain: ingested CSV #{path} -> track #{track_name}, #{chunks_processed} rows")
+        Logger.info(
+          "Terrain: ingested CSV #{path} -> track #{track_name}, #{chunks_processed} rows"
+        )
+
         {:ok, %{tracks: 1, chunks: chunks_processed}}
 
       {:error, reason} ->

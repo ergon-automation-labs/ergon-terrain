@@ -161,6 +161,7 @@ defmodule BotArmyTerrain.Ingestion.MarkdownDirectoryImporter do
     with {:ok, chunk} <-
            ChunkStore.put_chunk(%{
              id: lesson.id,
+             tenant_id: BotArmyLibraryCore.Tenant.default_tenant_id(),
              track_id: track.id,
              source_type: "markdown",
              source_path: lesson.source_path,
