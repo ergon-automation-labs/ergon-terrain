@@ -30,6 +30,7 @@ defmodule BotArmyTerrain.Ingestion.MarkdownLessonParser do
     :title,
     :minutes,
     :body,
+    :raw,
     :frontmatter,
     :id
   ]
@@ -62,6 +63,7 @@ defmodule BotArmyTerrain.Ingestion.MarkdownLessonParser do
          title: title,
          minutes: integer(frontmatter["minutes"]),
          body: body |> String.trim_leading("\n") |> String.trim_trailing(),
+         raw: content,
          frontmatter: frontmatter,
          id: id_from_path(source_path)
        }}

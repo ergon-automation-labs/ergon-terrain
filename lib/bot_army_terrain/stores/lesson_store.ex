@@ -4,7 +4,7 @@ defmodule BotArmyTerrain.LessonStore do
   require Logger
   import Ecto.Query
 
-  alias BotArmyTerrain.{Repo, Schemas.Lesson}
+  alias BotArmyTerrain.{Repo, Schemas.ContentChunk, Schemas.Lesson}
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -63,6 +63,34 @@ defmodule BotArmyTerrain.LessonStore do
   @doc "List all lessons, ordered by insertion time, scoped to tenant."
   def list_lessons(tenant_id) do
     Repo.all(from(l in Lesson, where: l.tenant_id == ^tenant_id, order_by: [asc: l.inserted_at]))
+  end
+
+  @doc """
+  Lessons paired with the chunk each one points at, scoped to tenant.
+
+  A lesson row is only a title and a body: the file it came from, its position in the
+  subject and how long it takes all live in the chunk's `metadata`, because they are
+  properties of the text. Anything that lists a library (a page, an export) needs both
+  rows, so it asks for both instead of making one query per lesson.
+
+  Options: `:track_id` filters to one track.
+  """
+  def list_lessons_with_chunk(tenant_id, opts \\ []) do
+    query =
+      from(l in Lesson,
+        join: c in ContentChunk,
+        on: c.id == l.chunk_id,
+        where: l.tenant_id == ^tenant_id,
+        select: {l, c}
+      )
+
+    query =
+      case Keyword.get(opts, :track_id) do
+        nil -> query
+        track_id -> from([l, c] in query, where: l.track_id == ^track_id)
+      end
+
+    Repo.all(query)
   end
 
   @doc "List all lessons for a track, ordered by insertion time, scoped to tenant."
