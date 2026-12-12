@@ -33,7 +33,7 @@ defmodule BotArmyTerrain.Schemas.ContentChunk do
     chunk
     |> cast(attrs, @required ++ @optional)
     |> validate_required(@required)
-    |> validate_inclusion(:source_type, ~w(notion obsidian markdown csv manual))
+    |> validate_inclusion(:source_type, ~w(notion obsidian markdown csv manual yaml))
     |> foreign_key_constraint(:track_id)
   end
 end

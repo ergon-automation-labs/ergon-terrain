@@ -76,7 +76,7 @@ cp .env.example .env  # then edit .env for DB/NATS
   | `terrain.tracks.list` | `{}` | `{"tracks": [...]}` |
   | `terrain.tracks.create` | `{"name", "description"?}` | `{"track": {...}}` |
   | `terrain.tracks.update` | `{"track_id", "name"?, "description"?}` | `{"track": {...}}` |
-  | `terrain.cards.list` | `{"track_id"}` | `{"cards": [...]}` — **every** card, not only the due ones |
+  | `terrain.cards.list` | `{"track_id"}` or `{}` | `{"cards": [...]}` — **every** card, not only the due ones; with no `track_id`, every card on **every** deck plus `"total"` |
   | `terrain.cards.create` | `{"track_id", "front", "back", "card_type"?}` | `{"card": {...}}` |
   | `terrain.cards.update` | `{"card_id", "front"?, "back"?, "card_type"?}` | `{"card": {...}}` |
   | `terrain.cards.delete` | `{"card_id"}` | `{"deleted": true, "id": ...}` — a **mark**, not a delete |

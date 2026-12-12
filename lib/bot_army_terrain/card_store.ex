@@ -30,6 +30,29 @@ defmodule BotArmyTerrain.CardStore do
     Repo.all(query)
   end
 
+  @doc """
+  Every card on every deck, oldest first, scoped to tenant. Removed cards are not listed.
+
+  `terrain.cards.list` with no deck is a question about the deck *as a whole* — "what does
+  this bot hold" — and answering it with a refusal made the only way to count 134 cards
+  twenty-three calls. The review page's read already answers across decks
+  (`list_due_cards_across/2`), so this is the management door catching up with it.
+  """
+  def list_cards(tenant_id, opts \\ []) do
+    query =
+      from(c in Card,
+        where: c.tenant_id == ^tenant_id and is_nil(c.deleted_at),
+        order_by: [asc: c.inserted_at]
+      )
+
+    query =
+      if Keyword.get(opts, :exclude_suspended, false),
+        do: from(c in query, where: c.state != "suspended"),
+        else: query
+
+    Repo.all(query)
+  end
+
   @doc "Get cards due for review (next_review_at <= now), optionally limit, scoped to tenant."
   def list_due_cards(tenant_id, track_id, opts \\ []) do
     limit = Keyword.get(opts, :limit, 20)

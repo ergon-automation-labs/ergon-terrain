@@ -43,6 +43,14 @@ defmodule BotArmyTerrain.CardStoreBehaviour do
   """
   @callback list_cards_for_track(tenant_id :: binary, track_id :: binary) :: list
 
+  @doc """
+  Every card on every deck, oldest first, scoped to tenant.
+
+  `terrain.cards.list` with no deck asks this instead of refusing: the deck as a whole is a
+  question, and "which cards does this bot hold" is answered by a listing, not by an error.
+  """
+  @callback list_cards(tenant_id :: binary, opts :: keyword) :: list
+
   @doc "Remove one card by id — a mark, not a delete; `restore_card/2` puts it back."
   @callback delete_card(card_id :: binary) :: {:ok, any} | {:error, any}
 

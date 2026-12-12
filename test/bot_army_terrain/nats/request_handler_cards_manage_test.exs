@@ -53,10 +53,38 @@ defmodule BotArmyTerrain.NATS.RequestHandlerCardsManageTest do
       assert {:noreply, _state} = ask("terrain.cards.list", %{"track_id" => @track})
     end
 
-    test "a payload naming no deck asks the store nothing" do
-      expect(BotArmyTerrain.CardStoreMock, :list_cards_for_track, 0, fn _, _ -> [] end)
+    test "a payload naming no deck lists every deck's cards rather than refusing" do
+      expect(BotArmyTerrain.CardStoreMock, :list_cards, fn tenant, opts ->
+        assert opts == []
+        assert tenant == @tenant
+
+        [
+          %{
+            id: @card,
+            track_id: @track,
+            front: "What does a client buy?",
+            back: "A result.",
+            card_type: "basic",
+            state: "new",
+            next_review_at: nil
+          },
+          %{
+            id: @card,
+            track_id: "33333333-3333-3333-3333-333333333333",
+            front: "How many fires?",
+            back: "Six.",
+            card_type: "basic",
+            state: "new",
+            next_review_at: nil
+          }
+        ]
+      end)
 
       assert {:noreply, _state} = ask("terrain.cards.list", %{})
+    end
+
+    test "a track_id that is not an id is refused by name, not read" do
+      assert {:noreply, _state} = ask("terrain.cards.list", %{"track_id" => "not-a-uuid"})
     end
   end
 

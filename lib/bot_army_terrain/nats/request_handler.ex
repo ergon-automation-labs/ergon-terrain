@@ -65,7 +65,8 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
     %{
       subject: "terrain.cards.list",
       type: :request_reply,
-      description: "List every card in a deck (management)"
+      description:
+        "List every card on a deck, or on every deck when no track is named (management)"
     },
     %{
       subject: "terrain.cards.create",
@@ -578,17 +579,39 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   # there is to grade. Every one is tenant-scoped the same way the reads are, because the tenant
   # is what keeps one house's deck out of another's.
 
+  # Two questions, one subject. A payload naming a deck is the editing page's question
+  # ("what is on this deck"); a payload naming none is the deck's ("what does this bot
+  # hold"). The second used to be refused, which made `terrain.cards.list` unable to answer
+  # the question its own name asks — and the review page's read (`cards.due`) had already
+  # settled the same case the other way: no track means every deck.
   defp handle_request("terrain.cards.list", msg) do
     %{tenant_id: tenant_id} = BotArmyLibraryCore.Tenant.extract_context(msg)
 
     case msg["track_id"] do
       track_id when is_binary(track_id) and track_id != "" ->
-        cards = card_store().list_cards_for_track(tenant_id, track_id)
+        case Ecto.UUID.cast(track_id) do
+          {:ok, _uuid} ->
+            cards = card_store().list_cards_for_track(tenant_id, track_id)
 
-        BotArmyLibraryRuntime.NATS.Reply.ok(%{"cards" => Enum.map(cards, &card_row/1)})
+            BotArmyLibraryRuntime.NATS.Reply.ok(%{"cards" => Enum.map(cards, &card_row/1)})
 
-      _other ->
-        BotArmyLibraryRuntime.NATS.Reply.error("track_id required", :missing_track_id)
+          :error ->
+            # A string that is not an id is a caller's mistake, not a read to attempt: the
+            # query would raise on the cast and the rescue would report "this read failed
+            # inside the bot", which blames the wrong side.
+            BotArmyLibraryRuntime.NATS.Reply.error(
+              "track_id is not a UUID: #{track_id}",
+              :invalid_track_id
+            )
+        end
+
+      _no_track ->
+        cards = card_store().list_cards(tenant_id, [])
+
+        BotArmyLibraryRuntime.NATS.Reply.ok(%{
+          "cards" => Enum.map(cards, &card_row/1),
+          "total" => length(cards)
+        })
     end
   end
 
