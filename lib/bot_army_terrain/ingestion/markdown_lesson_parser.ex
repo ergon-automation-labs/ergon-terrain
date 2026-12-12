@@ -32,7 +32,8 @@ defmodule BotArmyTerrain.Ingestion.MarkdownLessonParser do
     :body,
     :raw,
     :frontmatter,
-    :id
+    :id,
+    exercises: []
   ]
 
   @type t :: %__MODULE__{}
@@ -65,7 +66,8 @@ defmodule BotArmyTerrain.Ingestion.MarkdownLessonParser do
          body: body |> String.trim_leading("\n") |> String.trim_trailing(),
          raw: content,
          frontmatter: frontmatter,
-         id: id_from_path(source_path)
+         id: id_from_path(source_path),
+         exercises: exercises(body)
        }}
     end
   end
@@ -200,7 +202,6 @@ defmodule BotArmyTerrain.Ingestion.MarkdownLessonParser do
   end
 
   defp readme?(basename), do: String.downcase(basename) == "readme.md"
-
   defp reject(true), do: {:error, :not_a_lesson}
   defp reject(_), do: :ok
 
@@ -214,4 +215,151 @@ defmodule BotArmyTerrain.Ingestion.MarkdownLessonParser do
   end
 
   defp integer(_), do: nil
+
+  # --- the exercises -----------------------------------------------------------
+
+  # A lesson teaches by asking. Where it asks, the ask is written as an HTML comment so
+  # the reader never sees the machinery:
+  #
+  #     <!-- exercise: predict
+  #     options:
+  #       ...
+  #     answer: ...
+  #     why: ...
+  #     -->
+  #
+  # `predict` answers in words; `spot` answers with the number of a line in `code:`.
+  # These are the only place a lesson states a question *and* its answer, which is what
+  # a card needs — so they are what the deck is raised from, rather than a second,
+  # model-written paraphrase of the same lesson.
+  @exercise ~r/<!--\s*exercise:\s*(\w+)\r?\n(.*?)-->/s
+  @slide_heading ~r/\A\s*(#+)\s+(.+?)\s*\z/
+
+  @doc """
+  The exercise blocks in a lesson body, each with the slide it sits on.
+
+  `question` is the nearest preceding heading, which is the sentence the exercise is
+  asking about; `prompt` is the prose immediately above the block. Returns `[]` for a
+  lesson that only explains.
+  """
+  def exercises(body) when is_binary(body) do
+    @exercise
+    |> Regex.scan(body, return: :index)
+    |> Enum.map(fn [{start, len} | _] -> {start, len} end)
+    |> Enum.map(fn {start, len} ->
+      chunk = binary_part(body, start, len)
+      before = binary_part(body, 0, start)
+
+      case Regex.run(@exercise, chunk, capture: :all_but_first) do
+        [kind, fields] ->
+          attrs = exercise_fields(fields)
+
+          %{
+            kind: String.trim(kind),
+            question: last_heading(before),
+            prompt: last_paragraph(before),
+            options: attrs["options"] || [],
+            code: attrs["code"] || [],
+            answer: attrs["answer"],
+            why: attrs["why"],
+            hint: attrs["hint"]
+          }
+
+        _ ->
+          nil
+      end
+    end)
+    |> Enum.reject(&(is_nil(&1) or is_nil(&1.answer) or &1.answer == ""))
+  end
+
+  # The block is `key: value` lines, with indented lines belonging to the list above:
+  # `options:` and `code:` collect one item per line, `answer`/`why`/`hint` are
+  # single-valued. A quoted value is unquoted, because the `why:` lines are prose and
+  # the authors quote them to keep a colon or a dash inside.
+  defp exercise_fields(fields) do
+    fields
+    |> String.split(~r/\r?\n/)
+    |> Enum.reduce({%{}, nil}, &field(&1, &2))
+    |> elem(0)
+  end
+
+  defp field(line, {acc, key}) do
+    cond do
+      String.trim(line) == "" -> {acc, key}
+      String.match?(line, ~r/\A\s+/) and key in ["options", "code"] -> {item(acc, key, line), key}
+      true -> {pair(acc, line, key), next_key(acc, line, key)}
+    end
+  end
+
+  defp item(acc, key, line) do
+    Map.update(acc, key, [String.trim(line)], &(&1 ++ [String.trim(line)]))
+  end
+
+  defp pair(acc, line, _key) do
+    case key_value(line) do
+      {k, ""} -> Map.put(acc, k, [])
+      {k, v} -> Map.put(acc, k, unquote_value(v))
+      nil -> acc
+    end
+  end
+
+  defp next_key(_acc, line, key) do
+    case key_value(line) do
+      {k, ""} -> k
+      {_k, _v} -> nil
+      nil -> key
+    end
+  end
+
+  defp key_value(line) do
+    case Regex.run(~r/\A([a-z_]+):\s?(.*)\z/, String.trim_trailing(line)) do
+      [_, k, v] -> {k, String.trim(v)}
+      nil -> nil
+    end
+  end
+
+  # Only a value wrapped in quotes is quoting its whole self: `why: "the model decided
+  # it was finished" is a story` quotes a phrase *inside* the sentence, and stripping
+  # that first mark of punctuation would edit the author's prose.
+  defp unquote_value(<<"\"", rest::binary>> = value) do
+    if String.ends_with?(rest, "\""),
+      do: rest |> String.trim_trailing("\""),
+      else: value
+  end
+
+  defp unquote_value(value), do: value
+
+  defp last_heading(before) do
+    before
+    |> String.split(~r/\r?\n/)
+    |> Enum.reverse()
+    |> Enum.find_value(fn line ->
+      case Regex.run(@slide_heading, line) do
+        [_, _hashes, heading] -> String.trim(heading)
+        nil -> nil
+      end
+    end)
+    |> Kernel.||("")
+  end
+
+  defp last_paragraph(before) do
+    before
+    |> String.split(~r/\r?\n\s*\r?\n/)
+    |> Enum.reverse()
+    |> Enum.reject(fn block ->
+      trimmed = String.trim(block)
+      trimmed == "" or String.starts_with?(trimmed, "<!--")
+    end)
+    |> Enum.find_value(fn block ->
+      cleaned = block |> String.trim() |> String.replace(~r/\s+/u, " ")
+
+      cond do
+        cleaned == "" -> nil
+        String.match?(cleaned, @slide_heading) -> nil
+        String.starts_with?(cleaned, "---") -> nil
+        true -> cleaned
+      end
+    end)
+    |> Kernel.||("")
+  end
 end
