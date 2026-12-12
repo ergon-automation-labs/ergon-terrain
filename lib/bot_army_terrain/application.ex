@@ -104,7 +104,7 @@ defmodule BotArmyTerrain.Application do
     if @env == :test, do: children, else: [{BotArmyTerrain.PulsePublisher, []} | children]
   end
 
-  # The three processes that hold subscriptions. They are named in one function because the
+  # The two processes that hold subscriptions. They are named in one function because the
   # Consumer was *missing from this list*: it existed, it had command handlers, it had a
   # subject list, and nothing ever started it — so on the host every
   # `bot.army.terrain.command.*` publish (ingest, import_cards, generate_cards) was delivered
@@ -112,14 +112,22 @@ defmodule BotArmyTerrain.Application do
   # nobody holds is not an error. Measured 2026-10-26: `/subsz` on mini showed the sixteen
   # RequestHandler subjects and not one command subject. It is public and takes the env so a
   # test can assert the consumer is supervised without booting a broker.
+  #
+  # There used to be a third, `NATS.EventHandler`, and it was a second copy of the Consumer's
+  # event handling: the same four subjects, the same handler modules, the same branches,
+  # differing only in the wording of log lines. Every LLM event was therefore handled twice —
+  # measured 2026-12-12 on mini, `/subsz?subs=1` showed two subscriptions on one connection
+  # (`cid 626920`, sids 42 and 47) for `events.llm.completion.terrain.game_generation`, which
+  # is what made a single phase-1 completion produce four phase-2 log lines: two handlings of
+  # `game`, each starting a `dojo`, each delivered twice. A subscription is counted, not a code
+  # path: the Consumer is a strict superset (it also owns `story_generation`), so it stays.
   @doc "Broker-facing children for a given environment."
   def nats_children(:test), do: []
 
   def nats_children(_env) do
     [
       {BotArmyTerrain.NATS.Consumer, []},
-      {BotArmyTerrain.NATS.RequestHandler, []},
-      {BotArmyTerrain.NATS.EventHandler, []}
+      {BotArmyTerrain.NATS.RequestHandler, []}
     ]
   end
 
