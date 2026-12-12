@@ -37,6 +37,45 @@ defmodule BotArmyTerrain.ChunkStore do
     end
   end
 
+  @doc """
+  Insert or replace a chunk whose id the caller chooses.
+
+  `upsert_chunk/1` dedupes by `(track_id, content_hash)`, which is right when the id is
+  free to be regenerated: a CSV row has no identity beyond its text. An imported
+  lesson is not free — its chunk id is derived from the file it came from, and the
+  lesson row points at it. Upserting there would insert a second chunk for edited text
+  and leave the lesson aimed at the old one. So this keys on the id, and clears the
+  embedding when the text it described has moved.
+  """
+  def put_chunk(attrs) do
+    attrs = Map.new(attrs, fn {k, v} -> {to_string(k), v} end)
+    id = Map.fetch!(attrs, "id")
+    content_hash = Map.get(attrs, "content_hash")
+
+    case Repo.get(ContentChunk, id) do
+      nil ->
+        %ContentChunk{id: id}
+        |> ContentChunk.changeset(attrs)
+        |> Repo.insert()
+
+      %ContentChunk{content_hash: ^content_hash} = existing ->
+        {:ok, existing}
+
+      existing ->
+        existing
+        |> Ecto.Changeset.change(
+          content: attrs["content"],
+          content_hash: content_hash,
+          source_type: attrs["source_type"] || existing.source_type,
+          source_path: attrs["source_path"] || existing.source_path,
+          metadata: attrs["metadata"] || existing.metadata,
+          embedding_vector: nil,
+          embedded_at: nil
+        )
+        |> Repo.update()
+    end
+  end
+
   @doc "List chunks for a track (for embedding or export)."
   def list_by_track(track_id) do
     from(c in ContentChunk, where: c.track_id == ^track_id, order_by: [asc: c.inserted_at])
