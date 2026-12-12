@@ -4,7 +4,7 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
 
   Handles:
   - terrain.tracks.list → {tracks: [...]}
-  - terrain.cards.due → {cards: [...]}
+  - terrain.cards.due → {cards, due, total, next_at} for one deck or all of them
   - terrain.review.submit → fire-and-forget
   - terrain.lesson.generation.request → {queued: true}
   """
@@ -366,27 +366,47 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   # Nothing called it until the maid's panel did (2026-10-26), which is why the defect
   # survived: no test exercised the clause either. The store is read through the app env
   # now, like every other handler here, so the clause can be tested without a database.
+  # A payload with no track is the review page's question — "what does the schedule want
+  # now" — and it is answered across every deck. A payload with a track is one deck's queue.
+  # Both replies carry the same four keys, so the page parses one shape: `cards` (the queue),
+  # `due` (how much of the deck is due), `total` (how big the deck is) and `next_at` (when the
+  # next card comes back, so an empty page can say when to return rather than nothing).
   defp handle_request("terrain.cards.due", msg) do
     %{tenant_id: tenant_id} = BotArmyLibraryCore.Tenant.extract_context(msg)
     track_id = msg["track_id"]
+    store = card_store()
 
-    if track_id do
-      store = Application.get_env(:bot_army_terrain, :card_store, BotArmyTerrain.CardStore)
-      cards = store.list_due_cards(tenant_id, track_id, limit: 20)
+    {cards, summary} =
+      if track_id do
+        rows =
+          store.list_due_cards(tenant_id, track_id, limit: 20)
+          |> Enum.map(&{&1, nil})
 
-      card_list =
-        Enum.map(cards, fn card ->
-          %{
-            "id" => card.id,
-            "front" => card.front,
-            "back" => card.back
-          }
-        end)
+        {rows, store.deck_summary(tenant_id, track_id)}
+      else
+        # The nil is passed rather than defaulted: a mock can only answer a callback's
+        # declared arity, and `deck_summary/1` is a defaulted head, not a callback.
+        {store.list_due_cards_across(tenant_id, limit: 20), store.deck_summary(tenant_id, nil)}
+      end
 
-      BotArmyLibraryRuntime.NATS.Reply.ok(%{"cards" => card_list})
-    else
-      BotArmyLibraryRuntime.NATS.Reply.error("track_id required", :missing_track_id)
-    end
+    card_list =
+      Enum.map(cards, fn {card, track_name} ->
+        %{
+          "id" => card.id,
+          "front" => card.front,
+          "back" => card.back,
+          "hook" => card.hook,
+          "track_id" => card.track_id,
+          "track_name" => track_name
+        }
+      end)
+
+    BotArmyLibraryRuntime.NATS.Reply.ok(%{
+      "cards" => card_list,
+      "due" => summary.due,
+      "total" => summary.total,
+      "next_at" => summary.next_at && DateTime.to_iso8601(summary.next_at)
+    })
   end
 
   # The tip of the day. Every deck is read, the choice is `Tip.choose/4`'s, and the reply

@@ -20,6 +20,22 @@ defmodule BotArmyTerrain.CardStoreBehaviour do
   @callback list_due_cards(tenant_id :: binary, track_id :: binary, opts :: keyword) :: list
 
   @doc """
+  Cards due across every deck, as `{card, track_name}`, scoped to tenant.
+
+  This is the review page's read: the schedule decides what to ask, so the page does not make
+  the reader choose a deck first.
+  """
+  @callback list_due_cards_across(tenant_id :: binary, opts :: keyword) :: [{any, binary}]
+
+  @doc """
+  Deck size, how much of it is due, and when the next card comes back.
+
+  An empty review page needs the third number: "nothing is due" with no date is a dead end.
+  """
+  @callback deck_summary(tenant_id :: binary, track_id :: binary | nil) ::
+              %{total: integer, due: integer, next_at: DateTime.t() | nil}
+
+  @doc """
   Every card in one track, oldest first, scoped to tenant.
 
   The management door reads this rather than `list_due_cards/3`: a deck is edited on the days

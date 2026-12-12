@@ -17,12 +17,16 @@ defmodule BotArmyTerrain.CardStore do
   @doc "List all cards for a track, scoped to tenant. Removed cards are not listed."
   def list_cards_for_track(tenant_id, track_id, opts \\ []) do
     query =
-      from c in Card,
-        where:
-          c.tenant_id == ^tenant_id and c.track_id == ^track_id and is_nil(c.deleted_at),
+      from(c in Card,
+        where: c.tenant_id == ^tenant_id and c.track_id == ^track_id and is_nil(c.deleted_at),
         order_by: [asc: c.inserted_at]
+      )
 
-    query = if Keyword.get(opts, :exclude_suspended, false), do: from(c in query, where: c.state != "suspended"), else: query
+    query =
+      if Keyword.get(opts, :exclude_suspended, false),
+        do: from(c in query, where: c.state != "suspended"),
+        else: query
+
     Repo.all(query)
   end
 
@@ -39,6 +43,59 @@ defmodule BotArmyTerrain.CardStore do
       limit: ^limit
     )
     |> Repo.all()
+  end
+
+  @doc """
+  Cards due now across every deck, with the name of the deck each came from.
+
+  The schedule decides what to ask, not the reader: a review page that made someone pick a
+  deck first would be asking them to do the scheduler's job. Rows come back as
+  `{card, track_name}` so a card on the page can say which rung it belongs to.
+  """
+  def list_due_cards_across(tenant_id, opts \\ []) do
+    limit = Keyword.get(opts, :limit, 20)
+    now = DateTime.utc_now()
+
+    from(c in Card,
+      join: t in BotArmyTerrain.Schemas.Track,
+      on: t.id == c.track_id,
+      where:
+        c.tenant_id == ^tenant_id and c.next_review_at <= ^now and c.state != "suspended" and
+          is_nil(c.deleted_at),
+      order_by: [asc: c.next_review_at],
+      limit: ^limit,
+      select: {c, t.name}
+    )
+    |> Repo.all()
+  end
+
+  @doc """
+  How big the deck is, how much of it is due, and when the next card comes back.
+
+  `next_at` is the honest empty state: a page with nothing to ask can say when something
+  will be asked instead of showing a blank card. It only counts cards that are still ahead
+  of the clock — a card that is due is in `due`, not in `next_at`.
+  """
+  def deck_summary(tenant_id, track_id \\ nil) do
+    now = DateTime.utc_now()
+
+    base =
+      from(c in Card,
+        where: c.tenant_id == ^tenant_id and is_nil(c.deleted_at) and c.state != "suspended"
+      )
+
+    base = if track_id, do: from(c in base, where: c.track_id == ^track_id), else: base
+
+    total = Repo.aggregate(base, :count, :id)
+
+    due =
+      Repo.aggregate(from(c in base, where: c.next_review_at <= ^now), :count, :id)
+
+    next_at =
+      from(c in base, where: c.next_review_at > ^now, select: min(c.next_review_at))
+      |> Repo.one()
+
+    %{total: total, due: due, next_at: next_at}
   end
 
   @doc """
@@ -59,6 +116,7 @@ defmodule BotArmyTerrain.CardStore do
   def create_card(tenant_id, attrs) do
     attrs = Map.new(attrs, fn {k, v} -> {to_string(k), v} end)
     attrs = Map.put(attrs, "tenant_id", tenant_id)
+
     %Card{}
     |> Card.changeset(attrs)
     |> Repo.insert()
