@@ -38,9 +38,29 @@ defmodule BotArmyTerrain.NATS.RequestHandlerCardsDueTest do
       assert opts == [limit: 20]
 
       [
-        %{id: "c-1", front: "What is the deposit rule?", back: "Half up front."},
-        %{id: "c-2", front: "What makes an invoice late?", back: "No reminder."}
+        %{
+          id: "c-1",
+          front: "What is the deposit rule?",
+          back: "Half up front.",
+          hook: nil,
+          track_id: asked_track
+        },
+        %{
+          id: "c-2",
+          front: "What makes an invoice late?",
+          back: "No reminder.",
+          hook: nil,
+          track_id: asked_track
+        }
       ]
+    end)
+
+    # A track-scoped question still reports the deck it asked about, so one shape of reply
+    # serves the deck page and the review page.
+    expect(BotArmyTerrain.CardStoreMock, :deck_summary, fn asked_tenant, asked_track ->
+      assert asked_tenant == tenant_id
+      assert asked_track == "11111111-1111-1111-1111-111111111111"
+      %{total: 9, due: 2, next_at: nil}
     end)
 
     assert {:noreply, _state} =
@@ -50,10 +70,46 @@ defmodule BotArmyTerrain.NATS.RequestHandlerCardsDueTest do
              })
   end
 
-  test "a payload naming no track answers instead of asking the store anything" do
-    # `expect` with zero allowed calls: a store read here would be a query for no track.
+  test "no track is the review page's question: it is answered across every deck" do
+    tenant_id = BotArmyLibraryCore.Tenant.default_tenant_id()
+
+    # The single-deck read must not be used for a payload that named no deck — a nil there
+    # is a query for nothing, which is the defect this clause used to have.
     expect(BotArmyTerrain.CardStoreMock, :list_due_cards, 0, fn _, _, _ -> [] end)
 
-    assert {:noreply, _state} = ask("terrain.cards.due", %{})
+    expect(BotArmyTerrain.CardStoreMock, :list_due_cards_across, fn asked_tenant, opts ->
+      assert asked_tenant == tenant_id
+      assert opts == [limit: 20]
+
+      [
+        {%{
+           id: "c-1",
+           front: "What ends the loop?",
+           back: "No tool call.",
+           hook: "the reply",
+           track_id: "t-1"
+         }, "Agents"}
+      ]
+    end)
+
+    expect(BotArmyTerrain.CardStoreMock, :deck_summary, fn asked_tenant, track ->
+      assert asked_tenant == tenant_id
+      assert track == nil
+      %{total: 134, due: 1, next_at: ~U[2026-12-14 09:00:00.000000Z]}
+    end)
+
+    assert {:noreply, _state} = ask("terrain.cards.due", %{"tenant_id" => tenant_id})
+  end
+
+  test "the reply an empty deck gets still says what the schedule knows" do
+    tenant_id = BotArmyLibraryCore.Tenant.default_tenant_id()
+
+    expect(BotArmyTerrain.CardStoreMock, :list_due_cards_across, fn _tenant, _opts -> [] end)
+
+    expect(BotArmyTerrain.CardStoreMock, :deck_summary, fn _tenant, _track ->
+      %{total: 0, due: 0, next_at: nil}
+    end)
+
+    assert {:noreply, _state} = ask("terrain.cards.due", %{"tenant_id" => tenant_id})
   end
 end
