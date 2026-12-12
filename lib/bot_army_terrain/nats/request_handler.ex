@@ -831,14 +831,23 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
     chunk_id = msg["chunk_id"]
     tenant_id = msg["tenant_id"] || BotArmyLibraryCore.Tenant.default_tenant_id()
 
-    case BotArmyTerrain.LessonStore.get_lesson_by_chunk(tenant_id, chunk_id) do
+    case lesson_store().get_lesson_by_chunk(tenant_id, chunk_id) do
       nil ->
         BotArmyLibraryRuntime.NATS.Reply.error("lesson not found", :lesson_not_found)
 
       lesson ->
+        # `content` is the file as written — frontmatter, heading, slide rules and
+        # speaker notes — because that is what a lesson *is*. `explanation` stays the
+        # parsed body for callers that only want prose; `/learn` renders `content`.
+        chunk = chunk_store().get(tenant_id, lesson.chunk_id)
+
         BotArmyLibraryRuntime.NATS.Reply.ok(%{
           "chunk_id" => lesson.chunk_id,
+          "track_id" => lesson.track_id,
           "title" => lesson.title,
+          "content" => chunk && chunk.content,
+          "metadata" => (chunk && chunk.metadata) || %{},
+          "source_path" => chunk && chunk.source_path,
           "explanation" => lesson.explanation,
           "external_link" => lesson.external_link || "",
           "difficulty" => lesson.difficulty,
@@ -857,23 +866,41 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
 
   defp handle_request("terrain.lesson.list", msg) do
     tenant_id = msg["tenant_id"] || BotArmyLibraryCore.Tenant.default_tenant_id()
-    lessons = BotArmyTerrain.LessonStore.list_lessons(tenant_id)
+    include_explanation = Map.get(msg, "include_explanation", true)
+
+    pairs = lesson_store().list_lessons_with_chunk(tenant_id, track_id: msg["track_id"])
 
     lesson_list =
-      Enum.map(lessons, fn l ->
-        %{
-          "chunk_id" => l.chunk_id,
-          "title" => l.title,
-          "explanation" => l.explanation,
-          "external_link" => l.external_link || "",
-          "difficulty" => l.difficulty,
-          "generated_at" => DateTime.to_iso8601(l.generated_at)
-        }
-      end)
+      pairs
+      |> Enum.map(&lesson_row(&1, include_explanation))
+      |> Enum.sort_by(&{&1["subject"] || "", &1["order"] || 1_000_000, &1["source_path"] || ""})
 
     BotArmyLibraryRuntime.NATS.Reply.ok(%{
       "lessons" => lesson_list
     })
+  end
+
+  # A listing is a table of contents, so it carries what a table of contents has —
+  # which subject, which position, how long — and leaves the body to `terrain.lesson.get`
+  # unless the caller asks for it (`include_explanation: true`, the default, because that
+  # is what this subject answered before and a caller that wants less can say so).
+  defp lesson_row({lesson, chunk}, include_explanation) do
+    metadata = chunk.metadata || %{}
+
+    row = %{
+      "chunk_id" => lesson.chunk_id,
+      "track_id" => lesson.track_id,
+      "subject" => metadata["subject"],
+      "order" => metadata["order"],
+      "minutes" => metadata["minutes"],
+      "source_path" => chunk.source_path,
+      "title" => lesson.title,
+      "external_link" => lesson.external_link || "",
+      "difficulty" => lesson.difficulty,
+      "generated_at" => DateTime.to_iso8601(lesson.generated_at)
+    }
+
+    if include_explanation, do: Map.put(row, "explanation", lesson.explanation), else: row
   end
 
   defp handle_request("terrain.game.generate", msg) do
@@ -1360,6 +1387,14 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
 
   defp track_store,
     do: Application.get_env(:bot_army_terrain, :track_store, BotArmyTerrain.TrackStore)
+
+  # Cards have had a `:card_store` seam from the beginning; lessons and chunks need the
+  # same one, or a door test has to stand up a database to assert what a reply looks like.
+  defp lesson_store,
+    do: Application.get_env(:bot_army_terrain, :lesson_store, BotArmyTerrain.LessonStore)
+
+  defp chunk_store,
+    do: Application.get_env(:bot_army_terrain, :chunk_store, BotArmyTerrain.ChunkStore)
 
   defp find_card(tenant_id, card_id) when is_binary(card_id) and card_id != "" do
     case card_store().get_card(tenant_id, card_id) do

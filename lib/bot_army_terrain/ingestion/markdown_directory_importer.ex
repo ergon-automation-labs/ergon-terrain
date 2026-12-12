@@ -155,6 +155,11 @@ defmodule BotArmyTerrain.Ingestion.MarkdownDirectoryImporter do
   # A lesson's chunk is keyed by its own id, not by content hash: the lesson row
   # points at this chunk, and an edit has to land on the row that pointer names.
   # `ChunkStore.put_chunk/1` owns that decision, including clearing a stale embedding.
+  #
+  # The chunk holds the file as written, frontmatter and heading included. A reader of
+  # a lesson needs the deck's own `---` and its `<!-- duration -->` markers, and the
+  # page that used to read these files over `para.fs.read` must not have to be taught a
+  # second, lossier dialect.
   defp put_chunk(lesson, track) do
     # A chunk that already carries an embedding is not queued again; one that is new,
     # or whose text moved, has an embedding that no longer describes it.
@@ -165,9 +170,9 @@ defmodule BotArmyTerrain.Ingestion.MarkdownDirectoryImporter do
              track_id: track.id,
              source_type: "markdown",
              source_path: lesson.source_path,
-             content: lesson.body,
+             content: lesson.raw,
              content_hash:
-               "sha256:" <> Base.encode16(:crypto.hash(:sha256, lesson.body), case: :lower),
+               "sha256:" <> Base.encode16(:crypto.hash(:sha256, lesson.raw), case: :lower),
              metadata: metadata(lesson)
            }) do
       if is_nil(chunk.embedded_at) do
