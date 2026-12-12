@@ -16,14 +16,21 @@ defmodule BotArmyTerrain.Ingestion.MarkdownDirectoryImporter do
     * the chunk id is derived from the lesson's PARA path, so re-importing an edited
       file updates the same two rows instead of growing a second copy.
 
-  What it deliberately does not do: generate cards. A lesson arriving is not a card
-  being scheduled, and the SRS state belongs to review, not to import.
+  What it deliberately does not do: write a card for every chunk. A lesson arrives, and
+  the deck is raised from what the lesson *asks* — its `<!-- exercise -->` blocks, which
+  are the only place it states a question beside its answer (`ExerciseCards`). Review
+  state still belongs to review: a card arrives `new` and unseen, which is the truth about
+  it.
   """
 
   require Logger
 
   alias BotArmyTerrain.{ChunkStore, LessonStore, TrackStore}
-  alias BotArmyTerrain.Ingestion.MarkdownLessonParser
+  alias BotArmyTerrain.Ingestion.{ExerciseCards, MarkdownLessonParser}
+
+  # Allow mocking via Application config (for tests)
+  defp card_store,
+    do: Application.get_env(:bot_army_terrain, :card_store, BotArmyTerrain.CardStore)
 
   @doc """
   Walk `base_path` and return the lessons it holds, in track order.
@@ -105,8 +112,10 @@ defmodule BotArmyTerrain.Ingestion.MarkdownDirectoryImporter do
   @doc """
   Import everything `plan/1` found under `base_path`.
 
-  Returns `{:ok, %{tracks: n, lessons: n}}`. Re-running it is safe: same file, same
-  ids, it updates in place.
+  Returns `{:ok, %{tracks: n, lessons: n, cards: n}}`. Re-running it is safe: same file,
+  same ids, it updates in place — and the deck's `(track_id, md5(front))` unique index
+  makes a second card for the same question impossible, so `cards:` counts the ones this
+  run raised rather than the ones it re-wrote.
   """
   def import(base_path) do
     with {:ok, plan} <- plan(base_path) do
@@ -131,25 +140,78 @@ defmodule BotArmyTerrain.Ingestion.MarkdownDirectoryImporter do
     tenant_id = BotArmyLibraryCore.Tenant.default_tenant_id()
 
     results = Enum.map(lessons, &import_one(&1, tenant_id))
-    imported = for {:ok, track} <- results, do: track
+    imported = for {:ok, track, _cards} <- results, do: track
+    cards = for {:ok, _track, cards} <- results, do: cards
     tracks = Enum.uniq_by(imported, & &1.id)
 
     # The number under a track's name has to agree with the rows behind it.
     Enum.each(tracks, &TrackStore.update_chunk_count_from_store(&1.id))
 
-    %{tracks: length(tracks), lessons: length(imported)}
+    %{
+      tracks: length(tracks),
+      lessons: length(imported),
+      cards: cards |> List.flatten() |> length()
+    }
   end
 
   defp import_one(lesson, tenant_id) do
     with {:ok, track} <- TrackStore.get_or_create_track_by_name(lesson.track),
          {:ok, chunk} <- put_chunk(lesson, track),
          {:ok, _lesson} <- put_lesson(lesson, track, chunk, tenant_id) do
-      {:ok, track}
+      {:ok, track, raise_cards(lesson, track, chunk, tenant_id)}
     else
       {:error, reason} ->
         Logger.warning("Markdown import: failed on #{lesson.source_path}: #{inspect(reason)}")
         {:error, reason}
     end
+  end
+
+  # A card is written once and then belongs to whoever reviews it. An exercise that was
+  # deleted from the lesson leaves its card alone: the deck's history is a fact about the
+  # reader, not about the file, and a file edit is not a reason to forget it.
+  defp raise_cards(lesson, track, chunk, tenant_id) do
+    cards = ExerciseCards.for_lesson(lesson, track.id, chunk.id)
+    written = write_cards(cards, &card_store().create_card(tenant_id, &1))
+
+    if written != [], do: TrackStore.update_card_count_from_store(tenant_id, track.id)
+
+    written
+  end
+
+  @doc """
+  Write the cards for a lesson, keeping the ones that were not already in the deck.
+
+  `create` is the store's `create_card/2` with the tenant already applied. A second
+  import of the same lesson asks for the same cards, and the deck's
+  `(track_id, md5(front))` unique index answers "already there" — which is not a
+  failure, it is the second import doing its job. Any other refusal is logged and
+  dropped: one malformed exercise must not stop a lesson from importing.
+  """
+  def write_cards(cards, create) when is_list(cards) and is_function(create, 1) do
+    Enum.flat_map(cards, &write_card(create, &1))
+  end
+
+  defp write_card(create, attrs) do
+    case create.(attrs) do
+      {:ok, card} -> [card]
+      {:error, reason} -> skipped(attrs, reason)
+    end
+  end
+
+  defp skipped(attrs, %Ecto.Changeset{errors: errors} = reason) do
+    unless Keyword.has_key?(errors, :track_id), do: warn(attrs, reason)
+    []
+  end
+
+  defp skipped(attrs, reason) do
+    warn(attrs, reason)
+    []
+  end
+
+  defp warn(attrs, reason) do
+    Logger.warning(
+      "Markdown import: card skipped for #{inspect(attrs.front)}: #{inspect(reason)}"
+    )
   end
 
   # A lesson's chunk is keyed by its own id, not by content hash: the lesson row

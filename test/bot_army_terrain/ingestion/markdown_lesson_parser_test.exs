@@ -158,6 +158,86 @@ defmodule BotArmyTerrain.Ingestion.MarkdownLessonParserTest do
     end
   end
 
+  describe "exercises" do
+    # The corpus has three kinds (measured 2026-12-12: predict 43, spot 42, choice 49
+    # across 104 lessons) and they differ only in how the answer is spelled. What the
+    # parser owes the deck is the question, the answer and the slide they belong to.
+    @lesson """
+    ---
+    subject: agents
+    lesson: 1
+    title: The loop in forty lines
+    minutes: 7
+    ---
+
+    ---
+
+    <!-- duration: 90 -->
+    ## What ends the loop
+
+    The model has just produced text and no tool call. What stopped the loop?
+
+    <!-- exercise: predict
+    options:
+      The model decided the task was finished
+      The response contained no tool call, and that is the only normal exit
+    answer: The response contained no tool call, and that is the only normal exit
+    why: "the model decided it was finished" is a story about intent that the code cannot see.
+    hint: the loop cannot read the model's mind, only its reply.
+    -->
+
+    ---
+
+    <!-- duration: 90 -->
+    ## Which line is the guard
+
+    Four lines from the loop above. Which one exists only to stop a runaway?
+
+    <!-- exercise: spot
+    code:
+      "def run(_task, _ctx, steps) when steps >= @max_steps, do: {:error, :budget}"
+      "result = Tools.call(name, args)"
+    answer: 1
+    why: the first clause is the only line that ends the loop without an answer.
+    -->
+    """
+
+    test "an exercise carries the slide's question, the prose ask, and its answer" do
+      assert {:ok, lesson} = MarkdownLessonParser.parse(@lesson, @path)
+      assert [predict, spot] = lesson.exercises
+
+      assert predict.kind == "predict"
+      assert predict.question == "What ends the loop"
+
+      assert predict.prompt ==
+               "The model has just produced text and no tool call. What stopped the loop?"
+
+      assert predict.answer ==
+               "The response contained no tool call, and that is the only normal exit"
+
+      assert length(predict.options) == 2
+
+      # Quotes *inside* a sentence are the author's punctuation, not a wrapper.
+      assert predict.why =~ ~r/\A"the model decided it was finished" is a story/
+
+      assert spot.kind == "spot"
+      assert spot.answer == "1"
+      assert length(spot.code) == 2
+    end
+
+    test "a lesson that only explains has no exercises" do
+      assert {:ok, lesson} = MarkdownLessonParser.parse(@frontmatter, @path)
+      assert lesson.exercises == []
+    end
+
+    test "an exercise with no answer is not a card and not an exercise" do
+      content = String.replace(@lesson, "answer: 1\n", "")
+
+      assert {:ok, lesson} = MarkdownLessonParser.parse(content, @path)
+      assert Enum.map(lesson.exercises, & &1.kind) == ["predict"]
+    end
+  end
+
   describe "track names" do
     test "match how /learn already spells a subject" do
       # GlobalSurface.Learn: subject |> String.replace(["-", "_"], " ") |> String.capitalize()

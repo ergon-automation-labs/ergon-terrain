@@ -12,6 +12,46 @@ defmodule BotArmyTerrain.Ingestion.MarkdownDirectoryImporterTest do
     path
   end
 
+  describe "write_cards/2" do
+    # The deck's unique index is on (track_id, md5(front)), so "already there" arrives as
+    # a changeset error on :track_id. That is the second import working, not a failure.
+    defp duplicate do
+      {:error,
+       Ecto.Changeset.add_error(
+         Ecto.Changeset.change(%BotArmyTerrain.Schemas.Card{}),
+         :track_id,
+         "a card with that front is already in this deck"
+       )}
+    end
+
+    test "every card is written when the deck is empty" do
+      cards = [%{front: "one", back: "1"}, %{front: "two", back: "2"}]
+
+      assert [%{front: "one"}, %{front: "two"}] =
+               MarkdownDirectoryImporter.write_cards(cards, fn attrs -> {:ok, attrs} end)
+    end
+
+    test "a card already in the deck is skipped, not counted, and not an error" do
+      cards = [%{front: "one", back: "1"}, %{front: "two", back: "2"}]
+
+      assert [%{front: "one"}] =
+               MarkdownDirectoryImporter.write_cards(cards, fn
+                 %{front: "one"} = attrs -> {:ok, attrs}
+                 %{front: "two"} -> duplicate()
+               end)
+    end
+
+    test "a card the store refuses for any other reason does not stop the lesson" do
+      cards = [%{front: "bad", back: ""}, %{front: "good", back: "2"}]
+
+      assert [%{front: "good"}] =
+               MarkdownDirectoryImporter.write_cards(cards, fn
+                 %{front: "good"} = attrs -> {:ok, attrs}
+                 _ -> {:error, :chunk_not_found}
+               end)
+    end
+  end
+
   describe "plan/1" do
     @tag :tmp_dir
     test "a folder per subject, a lesson per markdown file", %{tmp_dir: root} do
