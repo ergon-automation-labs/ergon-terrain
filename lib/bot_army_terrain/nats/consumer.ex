@@ -200,8 +200,49 @@ defmodule BotArmyTerrain.NATS.Consumer do
           {:error, reason} -> Logger.error("Terrain ingest failed: #{inspect(reason)}")
         end
 
+      "markdown" when is_binary(path) and path != "" ->
+        # A 105-file import is seconds of file reads and database writes. It runs in a
+        # task so the consumer keeps answering health and review while it works, and
+        # the result lands in the log as a line an operator can grep for.
+        resolved = resolve_lessons_path(path)
+
+        Task.start(fn ->
+          Logger.info("Terrain markdown ingest starting: #{resolved}")
+
+          case BotArmyTerrain.Ingestion.MarkdownDirectoryImporter.import(resolved) do
+            {:ok, stats} ->
+              Logger.info("Terrain markdown ingest completed: #{inspect(stats)}")
+
+            {:error, reason} ->
+              Logger.error("Terrain markdown ingest failed: #{inspect(reason)}")
+          end
+        end)
+
       _ ->
         Logger.info("Terrain ingest: unsupported source_type=#{source_type} or missing path")
+    end
+  end
+
+  # `/app/lessons` is the path lessons are addressed by in the fleet; it maps to the
+  # configured root so the same command works on a laptop and in a release. An
+  # absolute path is taken as given, because a PARA import names its own directory.
+  defp resolve_lessons_path(path) do
+    case path do
+      "/app/lessons" ->
+        configured_lessons_root()
+
+      "/app/lessons/" <> suffix ->
+        Path.join(configured_lessons_root(), suffix)
+
+      absolute ->
+        absolute
+    end
+  end
+
+  defp configured_lessons_root do
+    case System.get_env("TERRAIN_LESSONS_ROOT") do
+      env_root when is_binary(env_root) and env_root != "" -> env_root
+      _ -> "/etc/bot_army/lessons"
     end
   end
 
