@@ -79,6 +79,51 @@ defmodule BotArmyTerrain.Ingestion.ExerciseCardsTest do
     refute spot.back =~ ~r/\A1\n/
   end
 
+  test "a spot front carries the numbered code, because the code is what is spotted" do
+    [_, spot] = cards()
+
+    assert spot.front =~ "1. \"def run(_task, _ctx, steps) when steps >= @max_steps"
+    assert spot.front =~ "2. \"result = Tools.call(name, args)\""
+    refute spot.back =~ "result = Tools.call(name, args)"
+  end
+
+  test "two spot exercises over one heading are two cards, not one" do
+    # The corpus has exactly this: the same heading and prose above two different code
+    # blocks, both answered with "2". A front that leaves the code out collapses them.
+    content = """
+    ---
+    subject: coding
+    lesson: 4
+    title: The edge case pass
+    ---
+
+    ## Try it: find the line that cannot survive the empty list
+
+    Order is also the fifth edge.
+
+    <!-- exercise: spot
+    code:
+      total / length(list)
+      Enum.sum(list) / length(list)
+    answer: 2
+    -->
+
+    <!-- exercise: spot
+    code:
+      [first | rest]
+      hd(list)
+    answer: 2
+    -->
+    """
+
+    {:ok, lesson} = MarkdownLessonParser.parse(content, "coding/0004-the-edge-case-pass.md")
+    cards = ExerciseCards.for_lesson(lesson, @track_id, @chunk_id)
+
+    assert length(cards) == 2
+    assert Enum.uniq_by(cards, & &1.front) == cards
+    assert Enum.at(cards, 1).front =~ "hd(list)"
+  end
+
   test "the options go on the back, because rejecting the wrong one is half the recall" do
     [predict | _] = cards()
 

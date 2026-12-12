@@ -17,7 +17,9 @@ defmodule BotArmyTerrain.Ingestion.ExerciseCards do
       on the back beside the answer: knowing the answer is half of it, knowing which of
       the three the lesson rejected is the other half.
     * `spot` — a question about a numbered code block, answered with the number of a
-      line. The back names the line, because "1" alone is not an answer.
+      line. Its code goes on the front: a spot card without the code asks the reader to
+      remember the code and the answer at once, which is two cards. The back names the
+      line, because "1" alone is not an answer.
 
   A card's front is what the reader is asked; its back is the answer plus the lesson's
   own `why:`. The `hint:` is left off — it is a nudge towards the front, and putting it
@@ -30,6 +32,10 @@ defmodule BotArmyTerrain.Ingestion.ExerciseCards do
   # front that will not fit is not a question anymore, and a back past this is the whole
   # lesson rather than an answer.
   @front_max 300
+  # A spot front carries the code it asks about, and a block of four lines is longer than
+  # a sentence. Without it, two exercises over the same heading would look identical —
+  # and the corpus has them.
+  @spot_front_max 800
   @back_max 1_200
 
   @doc """
@@ -53,7 +59,7 @@ defmodule BotArmyTerrain.Ingestion.ExerciseCards do
       %{
         track_id: track_id,
         chunk_id: chunk_id,
-        front: clip(question, @front_max),
+        front: clip(front(exercise, question), front_max(exercise)),
         back: clip(back(exercise, answer), @back_max),
         card_type: "basic",
         generation_model: "markdown_import"
@@ -62,6 +68,19 @@ defmodule BotArmyTerrain.Ingestion.ExerciseCards do
       _ -> nil
     end
   end
+
+  defp front_max(%{kind: "spot"}), do: @spot_front_max
+  defp front_max(_exercise), do: @front_max
+
+  # A spot is asked about code, so the code is part of the ask.
+  defp front(%{kind: "spot"} = exercise, question) do
+    case code(exercise) do
+      nil -> question
+      block -> question <> "\n\n" <> block
+    end
+  end
+
+  defp front(_exercise, question), do: question
 
   # The heading names the slide; the prose under it is the actual ask. When both exist
   # and differ, the heading comes first, because a card out of context still needs to
@@ -80,7 +99,7 @@ defmodule BotArmyTerrain.Ingestion.ExerciseCards do
   defp back(exercise, answer) do
     answer = if exercise.kind == "spot", do: spotted(exercise, answer), else: answer
 
-    [answer, why(exercise), options(exercise), code(exercise)]
+    [answer, why(exercise), options(exercise)]
     |> Enum.reject(&(&1 in [nil, ""]))
     |> Enum.join("\n\n")
   end
