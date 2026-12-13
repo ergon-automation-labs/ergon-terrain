@@ -208,8 +208,9 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   end
 
   @impl true
-  def handle_info({:msg, %{topic: topic, body: body, reply_to: reply_to}}, state) do
+  def handle_info({:msg, %{topic: topic, body: body, reply_to: reply_to} = msg}, state) do
     Logger.debug("Terrain RequestHandler: #{topic}")
+    remember_sender(msg)
 
     case decode(body) do
       {:ok, msg} ->
@@ -267,8 +268,9 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   end
 
   @impl true
-  def handle_info({:msg, %{topic: topic, body: body}}, state) do
+  def handle_info({:msg, %{topic: topic, body: body} = msg}, state) do
     Logger.debug("Terrain RequestHandler (no reply): #{topic}")
+    remember_sender(msg)
 
     case decode(body) do
       {:ok, msg} -> handle_event(topic, msg)
@@ -298,6 +300,18 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   @doc "The doors this bot answers, each with the fields it cannot answer without."
   def subjects do
     Enum.map(@subjects, &Map.put(&1, :required, required_fields(&1.subject)))
+  end
+
+  # This bot subscribes through `Gnat.sub`, so Gnat hands the message straight to this process
+  # and the library's traced consumer never sees it. Without this, every refusal said
+  # `origin: null` about a caller that had named itself in `x-source-bot` — measured on mini at
+  # 0.13.2, 2026-12-13: `terrain.tracks.import {}` answered
+  # `{"origin":{"bot":null,"node":null}}` to a request sent with the header set.
+  #
+  # `remember/1` writes `%{bot: nil, node: nil}` for a message with no headers, so a long-lived
+  # handler cannot attribute one caller's name to the next request.
+  defp remember_sender(msg) do
+    BotArmyLibraryRuntime.Correlation.remember(Map.get(msg, :headers))
   end
 
   defp get_connection do

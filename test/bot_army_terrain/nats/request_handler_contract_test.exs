@@ -145,6 +145,37 @@ defmodule BotArmyTerrain.NATS.RequestHandlerContractTest do
     end
   end
 
+  describe "a sender is read off the message this bot was handed" do
+    # This bot subscribes with `Gnat.sub`, so Gnat delivers to this process directly and the
+    # library's traced consumer never runs. Measured on mini at 0.13.2: a request sent with
+    # `x-source-bot` set was answered `origin: null`.
+    test "the headers on the message name the sender" do
+      RequestHandler.handle_info(
+        {:msg,
+         %{
+           topic: "terrain.tracks.import",
+           body: "{}",
+           reply_to: "_INBOX.terrain.test",
+           headers: [{"x-source-bot", "maid-panel"}, {"x-source-node", "mini"}]
+         }},
+        %{}
+      )
+
+      assert BotArmyLibraryRuntime.Correlation.source() == %{bot: "maid-panel", node: "mini"}
+    end
+
+    test "a message with no headers clears the previous caller" do
+      BotArmyLibraryRuntime.Correlation.remember([{"x-source-bot", "maid-panel"}])
+
+      RequestHandler.handle_info(
+        {:msg, %{topic: "terrain.tracks.list", body: "{}", reply_to: "_INBOX.terrain.test"}},
+        %{}
+      )
+
+      assert BotArmyLibraryRuntime.Correlation.source() == %{bot: nil, node: nil}
+    end
+  end
+
   describe "a subject this bot does not answer" do
     test "is still the old refusal, not a list of thirty doors" do
       body = reply("terrain.not.a.door", %{})
