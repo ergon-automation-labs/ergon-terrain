@@ -12,11 +12,59 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   use GenServer
   require Logger
 
+  alias BotArmyLibraryRuntime.NATS.Requirements
   alias BotArmyTerrain.{TrackStore, CardStore, Handlers.SessionHandler}
 
   @reconnect_delay_ms 5000
   @registry_heartbeat_ms 20_000
   @version Mix.Project.config()[:version]
+
+  # What each door cannot answer without — one row per subject, and the row is what both the
+  # refusal and the advertised `required:` come from, so the two cannot disagree.
+  #
+  # A row holds only fields this door already refused to work without, or answered a question it
+  # could not have understood: `terrain.game.status` with no `track_id` used to answer
+  # `"status": "not_generated"`, which reads as "this deck has no game" when the truth was "you
+  # named no deck". `[]` is a real row — it says the door takes no field it cannot default.
+  #
+  # `terrain.story.choose` is `[]` on purpose: its payload is a *choice* (a `gate` index, or a
+  # `scene_id` with an `option`), and a table of conjunctions cannot say "one of these". The
+  # handler's own sentence is the better answer there.
+  @requires %{
+    "terrain.tracks.list" => [],
+    "terrain.tracks.import" => ["path"],
+    "terrain.track.import" => ["path"],
+    "terrain.cards.due" => [],
+    "terrain.tip.today" => [],
+    "terrain.story.today" => [],
+    "terrain.story.choose" => [],
+    "terrain.story.next" => [],
+    "terrain.ad.event" => ["creative_id", "kind", "boundary_key"],
+    "terrain.pitch.today" => ["projects"],
+    "terrain.pitch.record" => ["project_id"],
+    "terrain.cards.list" => [],
+    "terrain.cards.create" => ["track_id"],
+    "terrain.cards.update" => ["card_id"],
+    "terrain.cards.delete" => ["card_id"],
+    "terrain.cards.restore" => ["card_id"],
+    "terrain.tracks.create" => ["name"],
+    "terrain.tracks.update" => ["track_id"],
+    "terrain.review.submit" => ["card_id", "quality"],
+    "terrain.session.start" => ["track_id"],
+    "terrain.session.end" => ["session_id"],
+    "terrain.session.stats" => ["session_id"],
+    "terrain.cards.similar" => ["card_id"],
+    "terrain.lesson.generation.request" => ["chunk_id", "chunk_title", "chunk_content"],
+    "terrain.lesson.get" => ["chunk_id"],
+    "terrain.lesson.list" => [],
+    "terrain.game.generate" => ["track_id"],
+    "terrain.game.status" => ["track_id"],
+    "terrain.game.get" => ["track_id"],
+    "terrain.system.srs_signal" => []
+  }
+
+  @doc "The fields a subject cannot answer without. `[]` for a subject that takes none."
+  def required_fields(subject), do: Requirements.required(@requires, subject)
 
   @subjects [
     %{subject: "terrain.tracks.list", type: :request_reply, description: "List all tracks"},
@@ -124,6 +172,19 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
     }
   ]
 
+  # A subject with no row, or a row with no subject, is a compile error. The table is the door's
+  # contract and `@subjects` is the door's registry; if they can drift, one of them is a lie.
+  subjects_without_row = Enum.map(@subjects, & &1.subject) -- Map.keys(@requires)
+  rows_without_subject = Map.keys(@requires) -- Enum.map(@subjects, & &1.subject)
+
+  if subjects_without_row != [] or rows_without_subject != [] do
+    raise """
+    @requires and @subjects disagree in #{__MODULE__}:
+      subjects with no row: #{inspect(subjects_without_row)}
+      rows with no subject: #{inspect(rows_without_subject)}
+    """
+  end
+
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
   end
@@ -138,7 +199,7 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   def handle_continue(:connect, state) do
     case get_connection() do
       {:ok, conn} ->
-        BotArmyLibraryRuntime.Health.Responder.register_subjects(@subjects)
+        BotArmyLibraryRuntime.Health.Responder.register_subjects(subjects())
         subscribe(conn, state)
 
       {:error, _} ->
@@ -170,8 +231,28 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   # the store takes two), and both times the symptom on the far side was not an error but
   # **silence**: a request/reply with a dead handler simply times out. So the crash is caught
   # here, logged with its stacktrace, and answered as a refusal the caller can show.
-  defp answer(topic, msg) do
-    handle_request(topic, msg)
+  @doc """
+  Answer one request, as a JSON binary.
+
+  `handle_info/2` is the transport; this is the door. It is public so a test can ask it a
+  question without a broker, which is how the contract below is checked.
+  """
+  def answer(topic, msg) do
+    # The contract is checked before the door, so no clause can forget it and no two doors can
+    # answer the same gap in different words.
+    case Requirements.check(@requires, topic, msg) do
+      :ok ->
+        handle_request(topic, msg)
+
+      {:missing, required, missing} ->
+        Requirements.refuse(topic, required, missing)
+
+      # A topic with no row is not one of @subjects; `handle_request/2`'s catch-all refuses it as
+      # `unknown_topic`, which is the answer this bot has always given. The test below is what
+      # keeps the table and the registry the same set.
+      :unknown_subject ->
+        handle_request(topic, msg)
+    end
   rescue
     error ->
       Logger.error(
@@ -210,6 +291,13 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
     end
 
     {:noreply, state}
+  end
+
+  # `@subjects` is the registry (subject, type, description); `@requires` is the contract. Both
+  # are advertised together, so `bot.terrain.subjects` says what a door needs to be asked.
+  @doc "The doors this bot answers, each with the fields it cannot answer without."
+  def subjects do
+    Enum.map(@subjects, &Map.put(&1, :required, required_fields(&1.subject)))
   end
 
   defp get_connection do
@@ -253,7 +341,9 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
 
   defp register_with_registry(attempts) do
     deployment_status = Application.get_env(:bot_army_terrain, :deployment_status, "experimental")
-    BotArmyLibraryRuntime.Registry.register("terrain", @subjects, @version, deployment_status)
+
+    BotArmyLibraryRuntime.Registry.register("terrain", subjects(), @version, deployment_status)
+
     :ok
   rescue
     _e ->
@@ -296,12 +386,13 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
   end
 
   defp handle_request("terrain.tracks.import", msg) do
+    # A payload with no path never reaches this clause: the door refused it above, by name.
     path = msg["path"]
     resolved_path = resolve_import_path(path)
 
     cond do
-      is_nil(path) ->
-        BotArmyLibraryRuntime.NATS.Reply.error("path required", :missing_path)
+      not is_binary(path) ->
+        BotArmyLibraryRuntime.NATS.Reply.error("path must be a string", :invalid_path)
 
       not File.exists?(resolved_path) ->
         BotArmyLibraryRuntime.NATS.Reply.error(
@@ -620,8 +711,9 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
     track_id = msg["track_id"]
 
     cond do
-      not is_binary(track_id) or track_id == "" ->
-        BotArmyLibraryRuntime.NATS.Reply.error("track_id required", :missing_track_id)
+      # Absent or blank is the door's sentence (`missing_fields`); a number or a map is this one.
+      not is_binary(track_id) ->
+        BotArmyLibraryRuntime.NATS.Reply.error("track_id must be a string", :invalid_track_id)
 
       is_nil(track_store().get_track(track_id)) ->
         BotArmyLibraryRuntime.NATS.Reply.error("there is no deck with that id", :track_not_found)
@@ -783,7 +875,7 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
     %{tenant_id: tenant_id} = BotArmyLibraryCore.Tenant.extract_context(msg)
     session_id = msg["session_id"]
 
-    if session_id do
+    if is_binary(session_id) do
       store =
         Application.get_env(
           :bot_army_terrain,
@@ -806,7 +898,7 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
           BotArmyLibraryRuntime.NATS.Reply.error(stats_error(reason), :stats_error)
       end
     else
-      BotArmyLibraryRuntime.NATS.Reply.error("session_id required", :missing_session_id)
+      BotArmyLibraryRuntime.NATS.Reply.error("session_id must be a string", :invalid_session_id)
     end
   end
 
@@ -818,7 +910,7 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
     card_id = msg["card_id"]
     limit = msg["limit"] || 5
 
-    if card_id do
+    if is_binary(card_id) do
       case CardStore.get_card(tenant_id, card_id) do
         nil ->
           BotArmyLibraryRuntime.NATS.Reply.error("card not found", :card_not_found)
@@ -844,30 +936,26 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
           end
       end
     else
-      BotArmyLibraryRuntime.NATS.Reply.error("card_id required", :missing_card_id)
+      BotArmyLibraryRuntime.NATS.Reply.error("card_id must be a string", :invalid_card_id)
     end
   end
 
+  # `chunk_id`, `chunk_title` and `chunk_content` are all in the table above, so a payload
+  # missing any of them — or carrying an empty one — is refused by the door before this clause.
+  # It used to be `if chunk_id && chunk_title && chunk_content`, and `""` is truthy in Elixir,
+  # so an empty title queued a lesson whose title was the empty string.
   defp handle_request("terrain.lesson.generation.request", msg) do
     chunk_id = msg["chunk_id"]
-    chunk_title = msg["chunk_title"] || ""
-    chunk_content = msg["chunk_content"] || ""
+    chunk_title = msg["chunk_title"]
+    chunk_content = msg["chunk_content"]
 
-    if chunk_id && chunk_title && chunk_content do
-      # Queue for background generation
-      BotArmyTerrain.LessonGenerationWorker.queue_lesson(chunk_id, chunk_title, chunk_content)
+    BotArmyTerrain.LessonGenerationWorker.queue_lesson(chunk_id, chunk_title, chunk_content)
 
-      BotArmyLibraryRuntime.NATS.Reply.ok(%{
-        "queued" => true,
-        "chunk_id" => chunk_id,
-        "message" => "Lesson generation queued"
-      })
-    else
-      BotArmyLibraryRuntime.NATS.Reply.error(
-        "chunk_id, chunk_title, and chunk_content required",
-        :missing_fields
-      )
-    end
+    BotArmyLibraryRuntime.NATS.Reply.ok(%{
+      "queued" => true,
+      "chunk_id" => chunk_id,
+      "message" => "Lesson generation queued"
+    })
   end
 
   defp handle_request("terrain.lesson.get", msg) do
@@ -950,8 +1038,9 @@ defmodule BotArmyTerrain.NATS.RequestHandler do
     track_id = msg["track_id"]
 
     cond do
-      is_nil(track_id) ->
-        BotArmyLibraryRuntime.NATS.Reply.error("track_id required", :missing_track_id)
+      # An absent `track_id` is refused by the door; this clause answers for a value.
+      not is_binary(track_id) ->
+        BotArmyLibraryRuntime.NATS.Reply.error("track_id must be a string", :invalid_track_id)
 
       is_nil(TrackStore.get_track(track_id)) ->
         BotArmyLibraryRuntime.NATS.Reply.error("track not found", :track_not_found)
