@@ -1,7 +1,11 @@
 import Config
 
-# Load .env for local development
-if File.exists?("config/.env") or File.exists?(".env") do
+# Load .env for local development — **never under `:test`**. A gitignored `.env` is how
+# a bot's own shell came to hold `NATS_PORT=4222`, and `config/runtime.exs` reads that
+# variable: a test suite would then publish real outcome events onto the production bus
+# and look hermetic while doing it. Its two siblings (fitness, chore) grew this guard on
+# 2026-10-13 after exactly that; terrain was the third and never got it.
+if config_env() != :test and (File.exists?("config/.env") or File.exists?(".env")) do
   path = if File.exists?("config/.env"), do: "config/.env", else: ".env"
 
   File.stream!(path)
@@ -14,6 +18,25 @@ if File.exists?("config/.env") or File.exists?(".env") do
       _ -> nil
     end
   end)
+end
+
+# Where this bot's test suite is allowed to publish.
+#
+# `Connection.pick_servers/2` resolves opts -> app config -> `NATS_PORT`/`NATS_HOST` in
+# the environment -> 4223. App config is checked *before* the environment, which is the
+# only reason this line can be trusted: an exported `NATS_PORT=4222` is overridden here
+# instead of being obeyed.
+#
+# On 2026-12-15 a `make test-all` ran from a shell that exported `NATS_PORT=4222`. Every
+# bot suite connected to the *production* broker, and the handler tests published real
+# `outcomes.*` events — 22 `workout_log_invalid`, 6 `chore_create_invalid`, 4+4 terrain
+# session failures — which the fleet's new activity axis recorded as a day of work. A
+# test that publishes a fabricated outcome is worse than a test that fails: it writes a
+# false memory, and nothing downstream can tell it from the truth.
+#
+# So a test run cannot choose production, whatever the shell says.
+if config_env() == :test do
+  config :bot_army_library_runtime, :nats, servers: [{"localhost", 4223}]
 end
 
 config :bot_army_terrain, :deployment_status, "experimental"
@@ -60,4 +83,3 @@ env_config = "#{config_env()}.exs"
 if File.exists?(Path.join(__DIR__, env_config)) do
   import_config env_config
 end
-
