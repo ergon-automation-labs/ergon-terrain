@@ -12,6 +12,7 @@ defmodule BotArmyTerrain.NATS.Consumer do
   @version Mix.Project.config()[:version]
   @registry_heartbeat_ms 20_000
 
+  @subjects [
     %{
       subject: "gossip.tavern.narrated",
       type: :request,
