@@ -32,10 +32,28 @@ defmodule BotArmyTerrain.Application do
       |> maybe_add_story_writer()
       |> maybe_add_pulse_publisher()
       |> maybe_add_outcome_tracker()
+      |> maybe_add_health_responder()
       |> add_nats_children(@env)
 
     opts = [strategy: :one_for_one, name: BotArmyTerrain.Supervisor]
     Supervisor.start_link(children, opts)
+  end
+
+
+  defp maybe_add_health_responder(children) do
+    if @env == :test,
+      do: children,
+      else: [
+        {BotArmyLibraryRuntime.Health.Responder,
+         [
+           bot_name: :terrain,
+           repo: BotArmyTerrain.Repo,
+           version: Mix.Project.config()[:version],
+           health_check: BotArmyTerrain.Health,
+           enabled: true
+         ]}
+        | children
+      ]
   end
 
   defp maybe_add_repo(children) do
