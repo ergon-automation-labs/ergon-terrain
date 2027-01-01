@@ -13,6 +13,21 @@ defmodule BotArmyTerrain.Application do
 
   @env Mix.env()
 
+  # Read at compile time, never at runtime: `Mix` is not in a release, so a call to
+  # `Mix.Project.config/0` inside `start/2` is a crash on every boot that `mix test` can never
+  # show you. That is exactly how this bot was dead for weeks — the beam died in
+  # `maybe_add_health_responder/1` and launchd dutifully restarted it into the same wall.
+  @version Mix.Project.config()[:version]
+
+  @doc """
+  The version this build is.
+
+  Read at compile time so it is the version the release is, and so no function here reaches
+  for `Mix` after boot, where Mix does not exist.
+  """
+  @spec version() :: String.t()
+  def version, do: @version
+
   @impl true
   def start(_type, _args) do
     children =
@@ -48,7 +63,7 @@ defmodule BotArmyTerrain.Application do
          [
            bot_name: :terrain,
            repo: BotArmyTerrain.Repo,
-           version: Mix.Project.config()[:version],
+           version: @version,
            health_check: BotArmyTerrain.Health,
            enabled: true
          ]}

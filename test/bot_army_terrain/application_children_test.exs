@@ -62,4 +62,44 @@ defmodule BotArmyTerrain.ApplicationChildrenTest do
   test "tests boot no broker children" do
     assert Application.nats_children(:test) == []
   end
+
+  # `Mix` is not in a release. A call to it from a function that runs after boot is a crash on
+  # every start that the test suite cannot see, because under `mix test` Mix is loaded and the
+  # call quietly works. That is how this bot was dead: `maybe_add_health_responder/1` read
+  # `Mix.Project.config()[:version]` while building the supervision tree, the beam died during
+  # `Application.start/2`, and launchd restarted it into the same wall every ten seconds — for
+  # weeks. Nothing answered `terrain.cards.due`, so the lens logged a dead door every thirty
+  # seconds and the terrain surface went quiet.
+  #
+  # The rule this pins: in code that ships, `Mix.` may appear only in a module attribute, which
+  # the compiler evaluates while Mix is still there. `lib/mix/tasks/**` is exempt — a Mix task is
+  # the one place Mix is the point.
+  test "nothing that ships calls Mix at runtime" do
+    offenders =
+      Path.wildcard("lib/**/*.ex")
+      |> Enum.reject(&String.starts_with?(&1, "lib/mix/"))
+      |> Enum.flat_map(fn path ->
+        path
+        |> File.read!()
+        |> String.split("\n")
+        |> Enum.with_index(1)
+        |> Enum.filter(fn {line, _n} ->
+          String.contains?(line, "Mix.") and not String.starts_with?(String.trim(line), "@") and
+            not String.starts_with?(String.trim(line), "#")
+        end)
+        |> Enum.map(fn {line, n} -> "#{path}:#{n}: #{String.trim(line)}" end)
+      end)
+
+    assert offenders == [], """
+    Mix is not available in a release; these lines crash the bot on boot:
+    #{Enum.join(offenders, "\n")}
+    """
+  end
+
+  test "the health responder is told the version the release is" do
+    {:ok, vsn} = :application.get_key(:bot_army_terrain, :vsn)
+
+    assert Application.version() == to_string(vsn),
+           "the responder must report the released version, or verify-deployed compares against nothing"
+  end
 end
